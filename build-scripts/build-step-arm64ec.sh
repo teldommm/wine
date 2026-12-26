@@ -174,8 +174,33 @@ do
 
   if [ "$arg" == "--package" ]
   then
-    # bin/ lib/ share/ at the top, like the proton-9.0-arm64ec.tar.zst the emulator bundles
-    tar -C $OUTPUT_DIR -I 'zstd -19 -T0' -cf $HOME/$PACKAGE_NAME.tar.zst bin lib share || exit 1
-    echo "$PACKAGE_NAME.tar.zst: $(stat -c %s $HOME/$PACKAGE_NAME.tar.zst) bytes, sha256 $(sha256sum $HOME/$PACKAGE_NAME.tar.zst | cut -d' ' -f1)"
+    (
+      set -eo pipefail
+      export LC_ALL=C
+      cd "$OUTPUT_DIR"
+      for entry in bin/wine bin/wineserver lib/wine share/wine; do
+        [[ -e "$entry" ]] || { echo "Missing $OUTPUT_DIR/$entry" >&2; exit 1; }
+      done
+
+      archive="$HOME/$PACKAGE_NAME.tar.zst"
+      partial=$(mktemp "$archive.XXXXXX")
+      trap 'rm -f -- "$partial"' EXIT
+
+      # Group matching DLL names across architectures within the 128 MiB window.
+      # Use a slash after the basename so even tabs and newlines in paths survive.
+      find bin lib share -printf '%f/%p\0' |
+        sort -z -t / -k1,1 |
+        cut -z -d / -f2- |
+        tar --format=gnu --no-recursion --hard-dereference --owner=0 --group=0 \
+            --numeric-owner --mtime=@0 -cf - --null -T - |
+        zstd --ultra -22 --long=27 -T4 -q -c > "$partial"
+
+      zstd -qt "$partial"
+      chmod 644 "$partial"
+      mv -f -- "$partial" "$archive"
+      echo "$PACKAGE_NAME.tar.zst: $(stat -c %s "$archive") bytes"
+    )
+    status=$?
+    if (( status != 0 )); then exit "$status"; fi
   fi
 done
