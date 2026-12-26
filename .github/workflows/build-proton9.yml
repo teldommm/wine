@@ -2,7 +2,7 @@ name: Build Proton 9.0 arm64ec
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ proton-9.0-arm64ec, main, master ]
   workflow_dispatch:
 
 jobs:
@@ -137,11 +137,13 @@ jobs:
       - name: Package Proton for ${{ matrix.arch }}
         run: |
           bash build-scripts/build-step-arm64ec.sh --package
-          mv $HOME/proton-9.0-arm64ec.tar.zst $GITHUB_WORKSPACE/
+          mv "$HOME/proton-9.0-arm64ec.tar.zst" "$GITHUB_WORKSPACE/"
 
       - name: Upload Proton build artifacts for ${{ matrix.arch }}
         uses: actions/upload-artifact@v4
         with:
           name: proton-9.0-arm64ec
+          compression-level: 0
+          if-no-files-found: error
           path: proton-9.0-arm64ec.tar.zst
           retention-days: 30
