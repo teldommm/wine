@@ -115,6 +115,8 @@ static void do_release( struct mutex *mutex )
     wake_up( &mutex->obj, 0 );
 }
 
+static struct list inproc_mutexes = LIST_INIT( inproc_mutexes );
+
 static struct mutex *create_mutex( struct object *root, const struct unicode_str *name,
                                    unsigned int attr, int owned, const struct security_descriptor *sd )
 {
@@ -128,7 +130,16 @@ static struct mutex *create_mutex( struct object *root, const struct unicode_str
             mutex->count = 0;
             mutex->owner = NULL;
             mutex->abandoned = 0;
-            if (owned) do_grab( mutex, current );
+            if (do_ntsync())
+            {
+                if (!create_inproc_mutex( &mutex->obj.inproc_sync, owned ? current->id : 0 ))
+                {
+                    release_object( mutex );
+                    return NULL;
+                }
+                list_add_tail( &inproc_mutexes, &mutex->entry );
+            }
+            else if (owned) do_grab( mutex, current );
         }
     }
     return mutex;
@@ -137,6 +148,14 @@ static struct mutex *create_mutex( struct object *root, const struct unicode_str
 void abandon_mutexes( struct thread *thread )
 {
     struct list *ptr;
+
+    if (do_ntsync())
+    {
+        struct mutex *mutex;
+        LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct mutex, entry )
+            abandon_inproc_mutex( &mutex->obj.inproc_sync, thread->id );
+        return;
+    }
 
     while ((ptr = list_head( &thread->mutex_list )) != NULL)
     {
@@ -196,6 +215,11 @@ static void mutex_destroy( struct object *obj )
     struct mutex *mutex = (struct mutex *)obj;
     assert( obj->ops == &mutex_ops );
 
+    if (obj->inproc_sync.type == INPROC_SYNC_MUTEX)
+    {
+        list_remove( &mutex->entry );
+        return;
+    }
     if (!mutex->count) return;
     mutex->count = 0;
     do_release( mutex );

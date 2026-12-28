@@ -203,6 +203,7 @@ void *alloc_object( const struct object_ops *ops )
         obj->handle_count = 0;
         obj->is_permanent = 0;
         obj->ops          = ops;
+        obj->inproc_sync = (struct inproc_sync){ .fd = -1 };
         obj->name         = NULL;
         obj->sd           = NULL;
         list_init( &obj->wait_queue );
@@ -449,6 +450,7 @@ void release_object( void *ptr )
         free_kernel_objects( obj );
         unlink_named_object( obj );
         obj->ops->destroy( obj );
+        if (obj->inproc_sync.fd >= 0) close( obj->inproc_sync.fd );
         free_object( obj );
     }
 }

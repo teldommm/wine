@@ -351,6 +351,13 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
 
     if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
 
+    if (do_ntsync())
+    {
+        ret = inproc_query_semaphore( handle, out );
+        if (!ret && ret_len) *ret_len = sizeof(*out);
+        return ret;
+    }
+
     if (do_fsync())
         return fsync_query_semaphore( handle, info, ret_len );
 
@@ -378,6 +385,9 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
 NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, ULONG count, ULONG *previous )
 {
     unsigned int ret;
+
+    if (do_ntsync())
+        return inproc_release_semaphore( handle, count, previous );
 
     if (do_fsync())
         return fsync_release_semaphore( handle, count, previous );
@@ -475,6 +485,9 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
     /* This comment is a dummy to make sure this patch applies in the right place. */
     unsigned int ret;
 
+    if (do_ntsync())
+        return inproc_set_event( handle, prev_state );
+
     if (do_fsync())
         return fsync_set_event( handle, prev_state );
 
@@ -500,6 +513,9 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
 {
     /* This comment is a dummy to make sure this patch applies in the right place. */
     unsigned int ret;
+
+    if (do_ntsync())
+        return inproc_reset_event( handle, prev_state );
 
     if (do_fsync())
         return fsync_reset_event( handle, prev_state );
@@ -537,6 +553,9 @@ NTSTATUS WINAPI NtPulseEvent( HANDLE handle, LONG *prev_state )
 {
     unsigned int ret;
 
+    if (do_ntsync())
+        return inproc_pulse_event( handle, prev_state );
+
     if (do_fsync())
         return fsync_pulse_event( handle, prev_state );
 
@@ -573,6 +592,13 @@ NTSTATUS WINAPI NtQueryEvent( HANDLE handle, EVENT_INFORMATION_CLASS class,
     }
 
     if (len != sizeof(EVENT_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+
+    if (do_ntsync())
+    {
+        ret = inproc_query_event( handle, out );
+        if (!ret && ret_len) *ret_len = sizeof(*out);
+        return ret;
+    }
 
     if (do_fsync())
         return fsync_query_event( handle, info, ret_len );
@@ -668,6 +694,9 @@ NTSTATUS WINAPI NtReleaseMutant( HANDLE handle, LONG *prev_count )
 {
     unsigned int ret;
 
+    if (do_ntsync())
+        return inproc_release_mutex( handle, prev_count );
+
     if (do_fsync())
         return fsync_release_mutex( handle, prev_count );
 
@@ -703,6 +732,13 @@ NTSTATUS WINAPI NtQueryMutant( HANDLE handle, MUTANT_INFORMATION_CLASS class,
     }
 
     if (len != sizeof(MUTANT_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+
+    if (do_ntsync())
+    {
+        ret = inproc_query_mutex( handle, out );
+        if (!ret && ret_len) *ret_len = sizeof(*out);
+        return ret;
+    }
 
     if (do_fsync())
         return fsync_query_mutex( handle, info, ret_len );
@@ -1568,6 +1604,12 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, BO
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
 
+    if (do_ntsync())
+    {
+        NTSTATUS ret = inproc_wait( count, handles, wait_any ? WaitAny : WaitAll, alertable, timeout );
+        if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+    }
+
     if (do_fsync())
     {
         NTSTATUS ret = fsync_wait_objects( count, handles, wait_any, alertable, timeout );
@@ -1617,6 +1659,9 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
     select_op_t select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
 
+    if (do_ntsync())
+        return inproc_signal_and_wait( signal, wait, alertable, timeout );
+
     if (do_fsync())
         return fsync_signal_and_wait( signal, wait, alertable, timeout );
 
@@ -1665,6 +1710,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     /* if alertable, we need to query the server */
     if (alertable)
     {
+        if (do_ntsync()) return inproc_wait( 0, NULL, WaitAny, TRUE, timeout );
+
         if (do_fsync())
         {
             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
@@ -2042,7 +2089,7 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
 
     TRACE( "(%p, %p, %p, %p, %p)\n", handle, key, value, io, timeout );
 
-    if (timeout && !timeout->QuadPart && (do_esync() || do_fsync()))
+    if (timeout && !timeout->QuadPart && (do_ntsync() || do_esync() || do_fsync()))
     {
         status = NtWaitForSingleObject( handle, FALSE, timeout );
         if (status != WAIT_OBJECT_0) return status;
@@ -2095,7 +2142,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
 
     TRACE( "%p %p %u %p %p %u\n", handle, info, (int)count, written, timeout, alertable );
 
-    if (timeout && !timeout->QuadPart && (do_esync() || do_fsync()))
+    if (timeout && !timeout->QuadPart && (do_ntsync() || do_esync() || do_fsync()))
     {
         status = NtWaitForSingleObject( handle, alertable, timeout );
         if (status != WAIT_OBJECT_0) goto done;

@@ -1420,6 +1420,7 @@ static struct file_lock *add_lock( struct fd *fd, int shared, file_pos_t start, 
     lock->end     = end;
     lock->fd      = fd;
     lock->process = current->process;
+    init_inproc_event( &lock->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
 
     /* now try to set a Unix lock */
     if (!set_unix_lock( lock->fd, lock->start, lock->end, lock->shared ? F_RDLCK : F_WRLCK ))
@@ -2239,6 +2240,8 @@ void set_fd_signaled( struct fd *fd, int signaled )
 {
     if (fd->comp_flags & FILE_SKIP_SET_EVENT_ON_HANDLE) return;
     fd->signaled = signaled;
+    if (do_ntsync() && fd->obj.inproc_sync.fd >= 0)
+        set_inproc_event( &fd->obj.inproc_sync, signaled );
     if (signaled) wake_up( fd->user, 0 );
 
     if (do_fsync() && !signaled)
@@ -2267,6 +2270,19 @@ int default_fd_signaled( struct object *obj, struct wait_queue_entry *entry )
 {
     struct fd *fd = get_obj_fd( obj );
     int ret = fd->signaled;
+    release_object( fd );
+    return ret;
+}
+
+int get_fd_inproc_sync( struct object *obj )
+{
+    struct fd *fd = get_obj_fd( obj );
+    int ret;
+
+    if (!fd) return -1;
+    if (fd->obj.inproc_sync.type == INPROC_SYNC_UNKNOWN)
+        init_inproc_event( &fd->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, fd->signaled );
+    ret = get_inproc_sync_fd( &fd->obj.inproc_sync );
     release_object( fd );
     return ret;
 }

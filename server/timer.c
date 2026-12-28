@@ -118,6 +118,7 @@ static struct timer *create_timer( struct object *root, const struct unicode_str
             timer->period   = 0;
             timer->timeout  = NULL;
             timer->thread   = NULL;
+            init_inproc_event( &timer->obj.inproc_sync, INPROC_SYNC_INTERNAL, manual, 0 );
             timer->esync_fd = -1;
             timer->fsync_idx = 0;
 
@@ -172,7 +173,7 @@ static void timer_callback( void *private )
 /* cancel a running timer */
 static int cancel_timer( struct timer *timer )
 {
-    int signaled = timer->signaled;
+    int signaled = do_ntsync() ? inproc_event_signaled( &timer->obj.inproc_sync ) : timer->signaled;
 
     if (timer->timeout)
     {
@@ -203,6 +204,11 @@ static int set_timer( struct timer *timer, timeout_t expire, unsigned int period
 
         if (do_esync())
             esync_clear( timer->esync_fd );
+    }
+    if (do_ntsync())
+    {
+        timer->signaled = 0;
+        set_inproc_event( &timer->obj.inproc_sync, 0 );
     }
     timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
     timer->period   = period;
@@ -326,7 +332,7 @@ DECL_HANDLER(get_timer_info)
                                                  TIMER_QUERY_STATE, &timer_ops )))
     {
         reply->when      = timer->when;
-        reply->signaled  = timer->signaled;
+        reply->signaled  = do_ntsync() ? inproc_event_signaled( &timer->obj.inproc_sync ) : timer->signaled;
         release_object( timer );
     }
 }

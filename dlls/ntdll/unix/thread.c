@@ -1113,6 +1113,7 @@ static void contexts_from_server( CONTEXT *context, context_t server_contexts[2]
  */
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
+    if (ntdll_get_thread_data()->inproc_alert_fd >= 0) close( ntdll_get_thread_data()->inproc_alert_fd );
     close( ntdll_get_thread_data()->wait_fd[0] );
     close( ntdll_get_thread_data()->wait_fd[1] );
     close( ntdll_get_thread_data()->reply_fd );

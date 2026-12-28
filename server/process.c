@@ -261,6 +261,7 @@ static struct job *create_job_object( struct object *root, const struct unicode_
             job->limit_flags = 0;
             job->terminating = 0;
             job->signaled = 0;
+            init_inproc_event( &job->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
             job->completion_port = NULL;
             job->completion_key = 0;
             job->parent = NULL;
@@ -695,6 +696,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
+    init_inproc_event( &process->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     process->esync_fd        = -1;
     process->fsync_idx       = 0;
     process->cpu_override.cpu_count = 0;
@@ -1241,6 +1243,7 @@ DECL_HANDLER(new_process)
         return;
     }
     info->process  = NULL;
+    init_inproc_event( &info->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     info->data     = NULL;
 
     info_ptr = get_req_data_after_objattr( objattr, &info->data_size );

@@ -89,7 +89,8 @@ static const struct object_ops mailslot_ops =
     mailslot_open_file,        /* open_file */
     no_kernel_obj_list,        /* get_kernel_obj_list */
     no_close_handle,           /* close_handle */
-    mailslot_destroy           /* destroy */
+    mailslot_destroy,          /* destroy */
+    get_fd_inproc_sync         /* get_inproc_sync_fd */
 };
 
 static enum server_fd_type mailslot_get_fd_type( struct fd *fd );
@@ -247,7 +248,8 @@ static const struct object_ops mailslot_device_file_ops =
     no_open_file,                           /* open_file */
     no_kernel_obj_list,                     /* get_kernel_obj_list */
     no_close_handle,                        /* close_handle */
-    mailslot_device_file_destroy            /* destroy */
+    mailslot_device_file_destroy,           /* destroy */
+    get_fd_inproc_sync                      /* get_inproc_sync_fd */
 };
 
 static const struct fd_ops mailslot_device_fd_ops =

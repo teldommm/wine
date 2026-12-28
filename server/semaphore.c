@@ -107,6 +107,11 @@ static struct semaphore *create_semaphore( struct object *root, const struct uni
             /* initialize it if it didn't already exist */
             sem->count = initial;
             sem->max   = max;
+            if (do_ntsync() && !create_inproc_semaphore( &sem->obj.inproc_sync, initial, max ))
+            {
+                release_object( sem );
+                return NULL;
+            }
         }
     }
     return sem;

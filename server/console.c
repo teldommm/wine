@@ -74,6 +74,7 @@ static struct object *console_lookup_name( struct object *obj, struct unicode_st
 static struct object *console_open_file( struct object *obj, unsigned int access,
                                          unsigned int sharing, unsigned int options );
 static int console_add_queue( struct object *obj, struct wait_queue_entry *entry );
+static int console_get_inproc_sync( struct object *obj );
 
 static const struct object_ops console_ops =
 {
@@ -98,7 +99,8 @@ static const struct object_ops console_ops =
     console_open_file,                /* open_file */
     no_kernel_obj_list,               /* get_kernel_obj_list */
     no_close_handle,                  /* close_handle */
-    console_destroy                   /* destroy */
+    console_destroy,                  /* destroy */
+    console_get_inproc_sync           /* get_inproc_sync_fd */
 };
 
 static enum server_fd_type console_get_fd_type( struct fd *fd );
@@ -252,7 +254,8 @@ static const struct object_ops screen_buffer_ops =
     screen_buffer_open_file,          /* open_file */
     no_kernel_obj_list,               /* get_kernel_obj_list */
     no_close_handle,                  /* close_handle */
-    screen_buffer_destroy             /* destroy */
+    screen_buffer_destroy,            /* destroy */
+    console_get_inproc_sync           /* get_inproc_sync_fd */
 };
 
 static void screen_buffer_write( struct fd *fd, struct async *async, file_pos_t pos );
@@ -342,7 +345,8 @@ static const struct object_ops console_input_ops =
     console_input_open_file,          /* open_file */
     no_kernel_obj_list,               /* get_kernel_obj_list */
     no_close_handle,                  /* close_handle */
-    console_input_destroy             /* destroy */
+    console_input_destroy,            /* destroy */
+    console_get_inproc_sync           /* get_inproc_sync_fd */
 };
 
 static void console_input_read( struct fd *fd, struct async *async, file_pos_t pos );
@@ -401,7 +405,8 @@ static const struct object_ops console_output_ops =
     console_output_open_file,         /* open_file */
     no_kernel_obj_list,               /* get_kernel_obj_list */
     no_close_handle,                  /* close_handle */
-    console_output_destroy            /* destroy */
+    console_output_destroy,           /* destroy */
+    console_get_inproc_sync           /* get_inproc_sync_fd */
 };
 
 static void console_output_write( struct fd *fd, struct async *async, file_pos_t pos );
@@ -487,10 +492,8 @@ static struct list screen_buffer_list = LIST_INIT(screen_buffer_list);
 static int queue_host_ioctl( struct console_server *server, unsigned int code, unsigned int output,
                              struct async *async, struct async_queue *queue );
 
-static int console_add_queue( struct object *obj, struct wait_queue_entry *entry )
+static void start_console_input( struct console *console )
 {
-    struct console *console = (struct console*)obj;
-    assert( obj->ops == &console_ops );
     /* before waiting, ensure conhost's input thread has been started */
     if (console->server && !console->server->once_input)
     {
@@ -498,7 +501,29 @@ static int console_add_queue( struct object *obj, struct wait_queue_entry *entry
         if (console->server->term_fd == -1)
             queue_host_ioctl( console->server, IOCTL_CONDRV_PEEK, 0, NULL, NULL );
     }
-    return add_queue( &console->obj, entry );
+}
+
+static int console_get_inproc_sync( struct object *obj )
+{
+    struct console *console;
+
+    if (obj->ops == &console_ops) console = (struct console *)obj;
+    else if (obj->ops == &screen_buffer_ops) console = ((struct screen_buffer *)obj)->input;
+    else console = current->process->console;
+    if (!console || (obj->ops == &console_output_ops && !console->active))
+    {
+        set_error( STATUS_ACCESS_DENIED );
+        return -1;
+    }
+    start_console_input( console );
+    return get_inproc_sync_fd( &console->obj.inproc_sync );
+}
+
+static int console_add_queue( struct object *obj, struct wait_queue_entry *entry )
+{
+    assert( obj->ops == &console_ops );
+    start_console_input( (struct console *)obj );
+    return add_queue( obj, entry );
 }
 
 static int console_signaled( struct object *obj, struct wait_queue_entry *entry )
@@ -555,6 +580,7 @@ static struct object *create_console(void)
 
     console->renderer      = NULL;
     console->signaled      = 0;
+    init_inproc_event( &console->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     console->active        = NULL;
     console->server        = NULL;
     console->fd            = NULL;
@@ -614,6 +640,8 @@ static void disconnect_console_server( struct console_server *server )
         fsync_clear( &server->obj );
     if (do_esync())
         esync_clear( server->esync_fd );
+    if (do_ntsync())
+        set_inproc_event( &server->obj.inproc_sync, 0 );
     while (!list_empty( &server->read_queue ))
     {
         struct console_host_ioctl *call = LIST_ENTRY( list_head( &server->read_queue ), struct console_host_ioctl, entry );
@@ -984,6 +1012,7 @@ static struct object *create_console_server( void )
         return NULL;
     }
     allow_fd_caching(server->fd);
+    init_inproc_event( &server->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     server->esync_fd = -1;
     server->fsync_idx = 0;
 
@@ -1579,7 +1608,11 @@ DECL_HANDLER(get_next_console_request)
 
     if (!server->console->renderer) server->console->renderer = current;
 
-    if (!req->signal) server->console->signaled = 0;
+    if (!req->signal)
+    {
+        server->console->signaled = 0;
+        if (do_ntsync()) set_inproc_event( &server->console->obj.inproc_sync, 0 );
+    }
     else if (!server->console->signaled)
     {
         server->console->signaled = 1;
@@ -1609,6 +1642,8 @@ DECL_HANDLER(get_next_console_request)
             fsync_clear( &server->obj );
         if (do_esync() && list_empty( &server->queue ))
             esync_clear( server->esync_fd );
+        if (do_ntsync() && list_empty( &server->queue ))
+            set_inproc_event( &server->obj.inproc_sync, 0 );
     }
 
     if (ioctl)
@@ -1698,6 +1733,8 @@ DECL_HANDLER(get_next_console_request)
         fsync_clear( &server->obj );
     if (do_esync() && list_empty( &server->queue ))
         esync_clear( server->esync_fd );
+    if (do_ntsync() && list_empty( &server->queue ))
+        set_inproc_event( &server->obj.inproc_sync, 0 );
 
     release_object( server );
 }

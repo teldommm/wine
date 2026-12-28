@@ -111,7 +111,37 @@ struct object_ops
     int (*close_handle)(struct object *,struct process *,obj_handle_t);
     /* destroy on refcount == 0 */
     void (*destroy)(struct object *);
+    /* optional delegate for objects whose wait state belongs to another object */
+    int (*get_inproc_sync_fd)(struct object *);
 };
+
+/* Internal events acquire a kernel descriptor only on the first client wait. */
+struct inproc_sync
+{
+    int fd;
+    unsigned int type : 8;
+    unsigned int manual : 1;
+    unsigned int signaled : 1;
+};
+
+extern int ntsync_device;
+static inline int do_ntsync(void) { return ntsync_device >= 0; }
+extern void ntsync_init(void);
+extern int create_inproc_mutex( struct inproc_sync *sync, thread_id_t owner );
+extern int create_inproc_semaphore( struct inproc_sync *sync, unsigned int initial, unsigned int max );
+extern void abandon_inproc_mutex( struct inproc_sync *sync, thread_id_t owner );
+extern void set_inproc_event( struct inproc_sync *sync, int state );
+extern int inproc_event_signaled( struct inproc_sync *sync );
+extern int get_inproc_sync_fd( struct inproc_sync *sync );
+
+static inline void init_inproc_event( struct inproc_sync *sync, enum inproc_sync_type type,
+                                      int manual, int state )
+{
+    sync->fd = -1;
+    sync->type = type;
+    sync->manual = !!manual;
+    sync->signaled = !!state;
+}
 
 struct object
 {
@@ -122,6 +152,7 @@ struct object
     struct object_name       *name;
     struct security_descriptor *sd;
     unsigned int              is_permanent:1;
+    struct inproc_sync        inproc_sync;
 #ifdef DEBUG_OBJECTS
     struct list               obj_list;
 #endif

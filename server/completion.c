@@ -158,6 +158,7 @@ static void completion_wait_satisfied( struct object *obj, struct wait_queue_ent
     if (list_empty( &wait->completion->queue ))
     {
         if (do_esync()) esync_clear( wait->completion->esync_fd );
+        if (do_ntsync()) set_inproc_event( &wait->completion->obj.inproc_sync, 0 );
         if (do_fsync()) fsync_clear( &wait->completion->obj );
     }
     if (wait->msg) free( wait->msg );
@@ -310,12 +311,13 @@ static struct completion *create_completion( struct object *root, const struct u
             list_init( &completion->queue );
             list_init( &completion->wait_queue );
             completion->depth = 0;
+            init_inproc_event( &completion->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
             completion->closed = 0;
+            if (do_esync()) completion->esync_fd = esync_create_fd( 0, 0 );
+            completion->fsync_idx = 0;
+            if (do_fsync()) completion->fsync_idx = fsync_alloc_shm( 0, 0 );
         }
     }
-    if (do_esync()) completion->esync_fd = esync_create_fd( 0, 0 );
-    completion->fsync_idx = 0;
-    if (do_fsync()) completion->fsync_idx = fsync_alloc_shm( 0, 0 );
     return completion;
 }
 
@@ -430,6 +432,7 @@ DECL_HANDLER(remove_completion)
         if (list_empty( &completion->queue ))
         {
             if (do_esync()) esync_clear( completion->esync_fd );
+            if (do_ntsync()) set_inproc_event( &completion->obj.inproc_sync, 0 );
             if (do_fsync()) fsync_clear( &completion->obj );
         }
     }

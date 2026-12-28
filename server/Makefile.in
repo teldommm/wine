@@ -12,6 +12,7 @@ SOURCES = \
 	device.c \
 	directory.c \
 	esync.c \
+	inproc_sync.c \
 	event.c \
 	fd.c \
 	file.c \

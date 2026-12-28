@@ -2361,8 +2361,11 @@ static void start_main_thread(void)
     dbg_init();
     startup_info_size = server_init_process();
     hacks_init();
-    fsync_init();
-    esync_init();
+    if (!do_ntsync())
+    {
+        fsync_init();
+        esync_init();
+    }
     virtual_map_user_shared_data();
     init_cpu_info();
     init_files();

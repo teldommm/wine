@@ -82,6 +82,7 @@ int do_fsync(void)
 #if defined(__linux__) && !defined(__ANDROID__)
     static int do_fsync_cached = -1;
 
+    if (do_ntsync()) return 0;
     if (do_fsync_cached == -1)
     {
         syscall( __NR_futex_waitv, 0, 0, 0, 0, 0);

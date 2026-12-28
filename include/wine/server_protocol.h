@@ -1075,7 +1075,9 @@ struct init_first_thread_reply
     timeout_t    server_start;
     unsigned int session_id;
     data_size_t  info_size;
+    int          ntsync;
     /* VARARG(machines,ushorts); */
+    char __pad_36[4];
 };
 
 
@@ -5880,6 +5882,50 @@ struct get_next_thread_reply
     char __pad_12[4];
 };
 
+enum inproc_sync_type
+{
+    INPROC_SYNC_UNKNOWN,
+    INPROC_SYNC_INTERNAL,
+    INPROC_SYNC_EVENT,
+    INPROC_SYNC_MUTEX,
+    INPROC_SYNC_SEMAPHORE,
+    INPROC_SYNC_QUEUE,
+    INPROC_SYNC_DELEGATED,
+};
+
+
+struct get_inproc_sync_fd_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+};
+struct get_inproc_sync_fd_reply
+{
+    struct reply_header __header;
+    int          type;
+    unsigned int access;
+};
+
+struct get_inproc_alert_fd_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct get_inproc_alert_fd_reply
+{
+    struct reply_header __header;
+};
+
+struct inproc_msgwait_request
+{
+    struct request_header __header;
+    int          in_msgwait;
+};
+struct inproc_msgwait_reply
+{
+    struct reply_header __header;
+};
+
 enum esync_type
 {
     ESYNC_SEMAPHORE = 1,
@@ -6356,6 +6402,9 @@ enum request
     REQ_suspend_process,
     REQ_resume_process,
     REQ_get_next_thread,
+    REQ_get_inproc_sync_fd,
+    REQ_get_inproc_alert_fd,
+    REQ_inproc_msgwait,
     REQ_create_esync,
     REQ_open_esync,
     REQ_get_esync_fd,
@@ -6664,6 +6713,9 @@ union generic_request
     struct suspend_process_request suspend_process_request;
     struct resume_process_request resume_process_request;
     struct get_next_thread_request get_next_thread_request;
+    struct get_inproc_sync_fd_request get_inproc_sync_fd_request;
+    struct get_inproc_alert_fd_request get_inproc_alert_fd_request;
+    struct inproc_msgwait_request inproc_msgwait_request;
     struct create_esync_request create_esync_request;
     struct open_esync_request open_esync_request;
     struct get_esync_fd_request get_esync_fd_request;
@@ -6970,6 +7022,9 @@ union generic_reply
     struct suspend_process_reply suspend_process_reply;
     struct resume_process_reply resume_process_reply;
     struct get_next_thread_reply get_next_thread_reply;
+    struct get_inproc_sync_fd_reply get_inproc_sync_fd_reply;
+    struct get_inproc_alert_fd_reply get_inproc_alert_fd_reply;
+    struct inproc_msgwait_reply inproc_msgwait_reply;
     struct create_esync_reply create_esync_reply;
     struct open_esync_reply open_esync_reply;
     struct get_esync_fd_reply get_esync_fd_reply;
@@ -6985,7 +7040,7 @@ union generic_reply
 
 /* ### protocol_version begin ### */
 
-#define SERVER_PROTOCOL_VERSION 809
+#define SERVER_PROTOCOL_VERSION 811
 
 /* ### protocol_version end ### */
 

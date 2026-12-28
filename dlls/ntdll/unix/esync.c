@@ -79,6 +79,7 @@ int do_esync(void)
 #ifdef HAVE_SYS_EVENTFD_H
     static int do_esync_cached = -1;
 
+    if (do_ntsync()) return 0;
     if (do_esync_cached == -1)
         do_esync_cached = getenv("WINEESYNC") && atoi(getenv("WINEESYNC")) && !do_fsync();
 

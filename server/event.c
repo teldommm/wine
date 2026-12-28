@@ -161,6 +161,7 @@ struct event *create_event( struct object *root, const struct unicode_str *name,
             list_init( &event->kernel_object );
             event->manual_reset = manual_reset;
             event->signaled     = initial_state;
+            init_inproc_event( &event->obj.inproc_sync, INPROC_SYNC_EVENT, manual_reset, initial_state );
             event->fsync_idx = 0;
 
             if (do_fsync())
@@ -236,6 +237,8 @@ void reset_event( struct event *event )
 
     if (do_esync())
         esync_clear( event->esync_fd );
+    if (do_ntsync())
+        set_inproc_event( &event->obj.inproc_sync, 0 );
 }
 
 static void event_dump( struct object *obj, int verbose )

@@ -103,6 +103,7 @@ struct ntdll_thread_data
 {
     void              *cpu_data[16];  /* reserved for CPU-specific data */
     void              *kernel_stack;  /* stack for thread startup and kernel syscalls */
+    int                inproc_alert_fd;
     int                esync_apc_fd;  /* fd to wait on for user APCs */
     int               *fsync_apc_futex;
     int                request_fd;    /* fd for sending server requests */
@@ -194,6 +195,25 @@ extern struct ldt_copy __wine_ldt_copy;
 #endif
 
 extern BOOL ac_odyssey;
+/* Kernel synchronization and the shared server descriptor socket. */
+extern int ntsync_device;
+static inline BOOL do_ntsync(void) { return ntsync_device >= 0; }
+extern pthread_mutex_t fd_cache_mutex;
+extern int receive_fd( obj_handle_t *handle );
+extern void close_inproc_sync( HANDLE handle );
+extern NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *prev_count );
+extern NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATION *info );
+extern NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state );
+extern NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state );
+extern NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state );
+extern NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info );
+extern NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count );
+extern NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info );
+extern NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                             BOOLEAN alertable, const LARGE_INTEGER *timeout );
+extern NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
+                                        const LARGE_INTEGER *timeout );
+
 extern BOOL fsync_simulate_sched_quantum;
 extern BOOL alert_simulate_sched_quantum;
 extern BOOL fsync_yield_to_waiters;

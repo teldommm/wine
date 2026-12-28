@@ -1641,6 +1641,12 @@ size_t server_init_process(void)
         ret = wine_server_call( req );
         pid               = reply->pid;
         tid               = reply->tid;
+        if (!ret && reply->ntsync)
+        {
+            obj_handle_t tag;
+            ntsync_device = receive_fd( &tag );
+            if (ntsync_device < 0 || tag != tid) server_protocol_error( "invalid ntsync device fd\n" );
+        }
         peb->SessionId    = reply->session_id;
         info_size         = reply->info_size;
         server_start_time = reply->server_start;
@@ -1796,7 +1802,10 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     /* always remove the cached fd; if the server request fails we'll just
      * retrieve it again */
     if (options & DUPLICATE_CLOSE_SOURCE)
+    {
+        close_inproc_sync( source );
         fd = remove_fd_from_cache( source );
+    }
 
     SERVER_START_REQ( dup_handle )
     {
@@ -1856,6 +1865,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
 
     /* always remove the cached fd; if the server request fails we'll just
      * retrieve it again */
+    close_inproc_sync( handle );
     fd = remove_fd_from_cache( handle );
 
     if (do_fsync())

@@ -1,0 +1,16 @@
+Kernel NTSync on Linux and Android
+
+At startup wineserver opens /dev/ntsync and tests event creation and a
+zero-timeout wait. On success it prints "ntsync: up and running." and
+passes the same device to every client. No extra library is required.
+
+Set PROTON_NO_NTSYNC=1 before starting wineserver to skip the probe.
+If the probe fails or is disabled the original fsync, esync and server
+selection rules apply. Restart wineserver to change modes. Build and
+deploy wineserver and ntdll together because the protocol has changed.
+
+Windows objects keep their Wine names, security descriptors and handles.
+The server owns their kernel descriptors. Clients request descriptors
+through get_inproc_sync_fd and hold references during waits. Internal
+async and completion operations that require server-side callbacks still
+use server waits. Their private handles cannot join kernel wait sets.

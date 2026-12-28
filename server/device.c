@@ -242,7 +242,8 @@ static const struct object_ops device_file_ops =
     no_open_file,                     /* open_file */
     device_file_get_kernel_obj_list,  /* get_kernel_obj_list */
     device_file_close_handle,         /* close_handle */
-    device_file_destroy               /* destroy */
+    device_file_destroy,              /* destroy */
+    get_fd_inproc_sync                /* get_inproc_sync_fd */
 };
 
 static const struct fd_ops device_file_fd_ops =
@@ -766,6 +767,8 @@ static void delete_file( struct device_file *file )
 
         if (do_esync() && file->device->manager && list_empty( &file->device->manager->requests ))
             esync_clear( file->device->manager->esync_fd );
+        if (do_ntsync() && file->device->manager && list_empty( &file->device->manager->requests ))
+            set_inproc_event( &file->device->manager->obj.inproc_sync, 0 );
 
         list_remove( &irp->mgr_entry );
         set_irp_result( irp, STATUS_FILE_DELETED, NULL, 0, 0 );
@@ -871,6 +874,7 @@ static struct device_manager *create_device_manager(void)
         if (do_fsync())
             manager->fsync_idx = fsync_alloc_shm( 0, 0 );
 
+        init_inproc_event( &manager->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
         if (do_esync())
             manager->esync_fd = esync_create_fd( 0, 0 );
     }
@@ -1068,6 +1072,8 @@ DECL_HANDLER(get_next_device_request)
 
                 if (do_esync() && list_empty( &manager->requests ))
                     esync_clear( manager->esync_fd );
+                if (do_ntsync() && list_empty( &manager->requests ))
+                    set_inproc_event( &manager->obj.inproc_sync, 0 );
             }
             else close_handle( current->process, reply->next );
         }

@@ -239,11 +239,20 @@ static void alloc_event_handles( struct debug_event *event, struct process *proc
     clear_error();  /* ignore errors, simply set handles to 0 */
 }
 
+static struct debug_event *find_event_to_send( struct debug_obj *debug_obj );
+
+static void update_debug_sync( struct debug_obj *debug_obj )
+{
+    if (do_ntsync())
+        set_inproc_event( &debug_obj->obj.inproc_sync, find_event_to_send( debug_obj ) != NULL );
+}
+
 /* unlink the first event from the queue */
 static void unlink_event( struct debug_obj *debug_obj, struct debug_event *event )
 {
     list_remove( &event->entry );
     if (event->sender->process->debug_event == event) event->sender->process->debug_event = NULL;
+    update_debug_sync( debug_obj );
     release_object( event );
 }
 
@@ -278,6 +287,7 @@ static void delay_event( struct debug_obj *debug_obj, struct debug_event *event 
 {
     event->state = EVENT_DELAYED;
     if (event->sender->process->debug_event == event) event->sender->process->debug_event = NULL;
+    update_debug_sync( debug_obj );
 }
 
 /* find the next event that we can send to the debugger */
@@ -365,6 +375,7 @@ static struct debug_obj *create_debug_obj( struct object *root, const struct uni
         {
             debug_obj->flags = flags;
             list_init( &debug_obj->event_queue );
+            init_inproc_event( &debug_obj->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
         }
     }
     return debug_obj;
@@ -432,6 +443,7 @@ static struct debug_event *alloc_debug_event( struct thread *thread, int code, c
     /* build the event */
     if (!(event = alloc_object( &debug_event_ops ))) return NULL;
     event->state     = EVENT_QUEUED;
+    init_inproc_event( &event->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     event->sender    = (struct thread *)grab_object( thread );
     event->file      = NULL;
     memset( &event->data, 0, sizeof(event->data) );
@@ -569,6 +581,7 @@ DECL_HANDLER(wait_debug_event)
     {
         event->state = EVENT_SENT;
         event->sender->process->debug_event = event;
+        update_debug_sync( debug_obj );
         reply->pid = get_process_id( event->sender->process );
         reply->tid = get_thread_id( event->sender );
         alloc_event_handles( event, current->process );

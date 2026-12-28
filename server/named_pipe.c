@@ -187,7 +187,8 @@ static const struct object_ops pipe_server_ops =
     pipe_server_open_file,        /* open_file */
     no_kernel_obj_list,           /* get_kernel_obj_list */
     async_close_obj_handle,       /* close_handle */
-    pipe_server_destroy           /* destroy */
+    pipe_server_destroy,          /* destroy */
+    get_fd_inproc_sync            /* get_inproc_sync_fd */
 };
 
 static const struct fd_ops pipe_server_fd_ops =
@@ -233,7 +234,8 @@ static const struct object_ops pipe_client_ops =
     no_open_file,                 /* open_file */
     no_kernel_obj_list,           /* get_kernel_obj_list */
     async_close_obj_handle,       /* close_handle */
-    pipe_end_destroy              /* destroy */
+    pipe_end_destroy,             /* destroy */
+    get_fd_inproc_sync            /* get_inproc_sync_fd */
 };
 
 static const struct fd_ops pipe_client_fd_ops =
@@ -316,7 +318,8 @@ static const struct object_ops named_pipe_device_file_ops =
     no_open_file,                            /* open_file */
     no_kernel_obj_list,                      /* get_kernel_obj_list */
     named_pipe_device_file_close_handle,     /* close_handle */
-    named_pipe_device_file_destroy           /* destroy */
+    named_pipe_device_file_destroy,          /* destroy */
+    get_fd_inproc_sync                       /* get_inproc_sync_fd */
 };
 
 static const struct fd_ops named_pipe_device_fd_ops =

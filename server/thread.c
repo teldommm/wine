@@ -268,6 +268,8 @@ static inline void init_thread_structure( struct thread *thread )
     thread->context         = NULL;
     thread->teb             = 0;
     thread->entry_point     = 0;
+    init_inproc_event( &thread->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+    init_inproc_event( &thread->alert_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     thread->esync_fd        = -1;
     thread->esync_apc_fd    = -1;
     thread->fsync_idx       = 0;
@@ -339,6 +341,7 @@ static struct context *create_thread_context( struct thread *thread )
     struct context *context;
     if (!(context = alloc_object( &context_ops ))) return NULL;
     context->status = STATUS_PENDING;
+    init_inproc_event( &context->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
     return context;
@@ -582,8 +585,9 @@ static void destroy_thread( struct object *obj )
     if (thread->id) free_ptid( thread->id );
     if (thread->token) release_object( thread->token );
 
-    if (do_esync())
-        close( thread->esync_fd );
+    if (thread->alert_sync.fd >= 0) close( thread->alert_sync.fd );
+    if (thread->esync_fd != -1) close( thread->esync_fd );
+    if (thread->esync_apc_fd != -1) close( thread->esync_apc_fd );
     if (thread->fsync_idx)
     {
         fsync_free_shm_idx( thread->fsync_idx );
@@ -670,6 +674,7 @@ static struct thread_apc *create_apc( struct object *owner, const apc_call_t *ca
         apc->caller      = NULL;
         apc->owner       = owner;
         apc->executed    = 0;
+        init_inproc_event( &apc->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
         apc->result.type = APC_NONE;
         if (owner) grab_object( owner );
     }
@@ -1295,6 +1300,9 @@ void wake_up( struct object *obj, int max )
     struct list *ptr;
     int ret;
 
+    if (do_ntsync() && obj->inproc_sync.type != INPROC_SYNC_UNKNOWN)
+        set_inproc_event( &obj->inproc_sync, 1 );
+
     if (do_fsync())
         fsync_wake_up( obj );
 
@@ -1388,6 +1396,9 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
     {
         wake_thread( thread );
 
+        if (do_ntsync() && queue == &thread->user_apc && !list_empty( queue ))
+            set_inproc_event( &thread->alert_sync, 1 );
+
         if (do_fsync() && queue == &thread->user_apc)
             fsync_wake_futex( thread->fsync_apc_idx );
 
@@ -1422,6 +1433,8 @@ void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_ty
     {
         if (apc->owner != owner) continue;
         list_remove( &apc->entry );
+        if (do_ntsync() && queue == &thread->user_apc && list_empty( queue ))
+            set_inproc_event( &thread->alert_sync, 0 );
         apc->executed = 1;
         wake_up( &apc->obj, 0 );
         release_object( apc );
@@ -1440,6 +1453,9 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system 
         apc = LIST_ENTRY( ptr, struct thread_apc, entry );
         list_remove( ptr );
     }
+
+    if (do_ntsync() && !system && list_empty( &thread->user_apc ))
+        set_inproc_event( &thread->alert_sync, 0 );
 
     if (do_fsync() && list_empty( &thread->system_apc ) && list_empty( &thread->user_apc ))
         fsync_clear_futex( thread->fsync_apc_idx );
@@ -1687,6 +1703,8 @@ DECL_HANDLER(init_first_thread)
     reply->session_id   = process->session_id;
     reply->info_size    = get_process_startup_info_size( process );
     reply->server_start = server_start_time;
+    if ((reply->ntsync = ntsync_device >= 0))
+        send_client_fd( process, ntsync_device, current->id );
     set_reply_data( supported_machines,
                     min( supported_machines_count * sizeof(unsigned short), get_reply_max_size() ));
 }

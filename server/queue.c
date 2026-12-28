@@ -140,6 +140,7 @@ struct msg_queue
     int                    keystate_lock;   /* owns an input keystate lock */
     const queue_shm_t     *shared;          /* thread queue shared memory ptr */
     int                    esync_fd;        /* esync file descriptor (signalled on message) */
+    int                    inproc_msgwait;
     int                    esync_in_msgwait; /* our thread is currently waiting on us */
     unsigned int           fsync_idx;
     int                    fsync_in_msgwait; /* our thread is currently waiting on us */
@@ -348,7 +349,9 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
         queue->last_get_msg    = current_time;
         queue->keystate_lock   = 0;
         queue->shared          = thread->queue_shared;
+        init_inproc_event( &queue->obj.inproc_sync, INPROC_SYNC_QUEUE, 1, 0 );
         queue->esync_fd        = -1;
+        queue->inproc_msgwait = 0;
         queue->esync_in_msgwait = 0;
         queue->fsync_idx       = 0;
         queue->fsync_in_msgwait = 0;
@@ -734,6 +737,8 @@ static inline void clear_queue_bits( struct msg_queue *queue, unsigned int bits 
 
     if (do_esync() && !is_signaled( queue ))
         esync_clear( queue->esync_fd );
+    if (do_ntsync() && !is_signaled( queue ))
+        set_inproc_event( &queue->obj.inproc_sync, 0 );
 
     SHARED_WRITE_BEGIN( queue, queue_shm_t )
     {
@@ -1261,6 +1266,8 @@ static int is_queue_hung( struct msg_queue *queue )
         if (get_wait_queue_thread(entry)->queue == queue)
             return 0;  /* thread is waiting on queue -> not hung */
     }
+
+    if (queue->inproc_msgwait) return 0;
 
     if (do_fsync() && queue->fsync_in_msgwait)
         return 0;   /* thread is waiting on queue in absentia -> not hung */
@@ -2980,6 +2987,8 @@ DECL_HANDLER(set_queue_mask)
 
         if (do_esync() && !is_signaled( queue ))
             esync_clear( queue->esync_fd );
+        if (do_ntsync() && !is_signaled( queue ))
+            set_inproc_event( &queue->obj.inproc_sync, 0 );
     }
 }
 
@@ -2999,6 +3008,8 @@ DECL_HANDLER(get_queue_status)
 
         if (do_esync() && !is_signaled( queue ))
             esync_clear( queue->esync_fd );
+        if (do_ntsync() && !is_signaled( queue ))
+            set_inproc_event( &queue->obj.inproc_sync, 0 );
 
         SHARED_WRITE_BEGIN( queue, queue_shm_t )
         {
@@ -3265,6 +3276,8 @@ DECL_HANDLER(get_message)
 
     if (do_esync() && !is_signaled( queue ))
         esync_clear( queue->esync_fd );
+    if (do_ntsync() && !is_signaled( queue ))
+        set_inproc_event( &queue->obj.inproc_sync, 0 );
 
 }
 
@@ -4023,6 +4036,17 @@ DECL_HANDLER(update_rawinput_devices)
 
     process->rawinput_mouse = find_rawinput_device( process, 1, 2 );
     process->rawinput_kbd = find_rawinput_device( process, 1, 6 );
+}
+
+DECL_HANDLER(inproc_msgwait)
+{
+    struct msg_queue *queue = get_current_queue();
+
+    if (!queue) return;
+    queue->inproc_msgwait = req->in_msgwait;
+    if (current->process->idle_event && !(queue->wake_mask & QS_SMRESULT))
+        set_event( current->process->idle_event );
+    if (queue->fd) set_fd_events( queue->fd, req->in_msgwait ? POLLIN : 0 );
 }
 
 DECL_HANDLER(esync_msgwait)
