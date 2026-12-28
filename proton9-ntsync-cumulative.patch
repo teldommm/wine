@@ -1,0 +1,2561 @@
+From 193261cf6d6597e06e86b6cf1f85f536f8602493 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 03:57:15 +0300
+Subject: [PATCH] server, ntdll: Backport independent kernel NTSync support to
+ Proton 9 ARM64EC.
+
+Probe the kernel driver once, share the same device with clients, and use
+separate protocol requests, object state and a reference-counted fd cache.
+Keep existing esync and fsync selection when the device is unavailable
+or PROTON_NO_NTSYNC=1. No userspace NTSync backend is included.
+
+Adapt the cache, ioctl helpers and UAPI from teldommm/proton-wine
+30f90311f05948439a4bce66ca3cef9384c38b8d.
+---
+ README.ntsync                  |  16 +
+ dlls/ntdll/Makefile.in         |   1 +
+ dlls/ntdll/unix/esync.c        |   1 +
+ dlls/ntdll/unix/fsync.c        |   1 +
+ dlls/ntdll/unix/inproc_sync.c  | 697 +++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/loader.c       |   7 +-
+ dlls/ntdll/unix/server.c       |  10 +
+ dlls/ntdll/unix/sync.c         |  51 ++-
+ dlls/ntdll/unix/thread.c       |   1 +
+ dlls/ntdll/unix/unix_private.h |  20 +
+ dlls/ntdll/unix/virtual.c      |   1 +
+ include/Makefile.in            |   1 +
+ include/wine/ntsync.h          |  59 +++
+ include/wine/server_protocol.h |  57 ++-
+ server/Makefile.in             |   1 +
+ server/change.c                |   3 +-
+ server/completion.c            |   9 +-
+ server/console.c               |  55 ++-
+ server/debugger.c              |  13 +
+ server/device.c                |   8 +-
+ server/esync.c                 |   1 +
+ server/event.c                 |   3 +
+ server/fd.c                    |  16 +
+ server/file.c                  |   3 +-
+ server/file.h                  |   1 +
+ server/fsync.c                 |   1 +
+ server/inproc_sync.c           | 191 +++++++++
+ server/mailslot.c              |   6 +-
+ server/main.c                  |   3 +-
+ server/mutex.c                 |  26 +-
+ server/named_pipe.c            |   9 +-
+ server/object.c                |   2 +
+ server/object.h                |  31 ++
+ server/process.c               |   3 +
+ server/protocol.def            |  27 ++
+ server/queue.c                 |  24 ++
+ server/request.h               |  17 +-
+ server/semaphore.c             |   5 +
+ server/serial.c                |   3 +-
+ server/sock.c                  |   3 +-
+ server/thread.c                |  22 +-
+ server/thread.h                |   1 +
+ server/timer.c                 |  10 +-
+ server/trace.c                 |  30 ++
+ 44 files changed, 1416 insertions(+), 34 deletions(-)
+ create mode 100644 README.ntsync
+ create mode 100644 dlls/ntdll/unix/inproc_sync.c
+ create mode 100644 include/wine/ntsync.h
+ create mode 100644 server/inproc_sync.c
+
+diff --git a/README.ntsync b/README.ntsync
+new file mode 100644
+index 0000000..29b2674
+--- /dev/null
++++ b/README.ntsync
+@@ -0,0 +1,16 @@
++Kernel NTSync on Linux and Android
++
++At startup wineserver opens /dev/ntsync and tests event creation and a
++zero-timeout wait. On success it prints "ntsync: up and running." and
++passes the same device to every client. No extra library is required.
++
++Set PROTON_NO_NTSYNC=1 before starting wineserver to skip the probe.
++If the probe fails or is disabled the original fsync, esync and server
++selection rules apply. Restart wineserver to change modes. Build and
++deploy wineserver and ntdll together because the protocol has changed.
++
++Windows objects keep their Wine names, security descriptors and handles.
++The server owns their kernel descriptors. Clients request descriptors
++through get_inproc_sync_fd and hold references during waits. Internal
++async and completion operations that require server-side callbacks still
++use server waits. Their private handles cannot join kernel wait sets.
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 90c138f..70dc62b 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -49,6 +49,7 @@ SOURCES = \
+ 	unix/debug.c \
+ 	unix/env.c \
+ 	unix/esync.c \
++	unix/inproc_sync.c \
+ 	unix/file.c \
+ 	unix/fsync.c \
+ 	unix/loader.c \
+diff --git a/dlls/ntdll/unix/esync.c b/dlls/ntdll/unix/esync.c
+index e996765..ee867bc 100644
+--- a/dlls/ntdll/unix/esync.c
++++ b/dlls/ntdll/unix/esync.c
+@@ -79,6 +79,7 @@ int do_esync(void)
+ #ifdef HAVE_SYS_EVENTFD_H
+     static int do_esync_cached = -1;
+ 
++    if (do_ntsync()) return 0;
+     if (do_esync_cached == -1)
+         do_esync_cached = getenv("WINEESYNC") && atoi(getenv("WINEESYNC")) && !do_fsync();
+ 
+diff --git a/dlls/ntdll/unix/fsync.c b/dlls/ntdll/unix/fsync.c
+index f486c7a..19adc13 100644
+--- a/dlls/ntdll/unix/fsync.c
++++ b/dlls/ntdll/unix/fsync.c
+@@ -183,6 +183,7 @@ int do_fsync(void)
+ #if defined(__linux__) && !defined(__ANDROID__) 
+     static int do_fsync_cached = -1;
+ 
++    if (do_ntsync()) return 0;
+     if (do_fsync_cached == -1)
+     {
+         syscall( __NR_futex_waitv, NULL, 0, 0, NULL, 0 );
+diff --git a/dlls/ntdll/unix/inproc_sync.c b/dlls/ntdll/unix/inproc_sync.c
+new file mode 100644
+index 0000000..b748ca4
+--- /dev/null
++++ b/dlls/ntdll/unix/inproc_sync.c
+@@ -0,0 +1,697 @@
++/*
++ * Process synchronisation
++ *
++ * Copyright 1996, 1997, 1998 Marcus Meissner
++ * Copyright 1997, 1999 Alexandre Julliard
++ * Copyright 1999, 2000 Juergen Schmied
++ * Copyright 2003 Eric Pouech
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <sys/types.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++
++#include "unix_private.h"
++#ifdef __linux__
++# include <sys/ioctl.h>
++# include "wine/ntsync.h"
++#endif
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntsync);
++
++int ntsync_device = -1;
++
++#ifdef __linux__
++static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
++{
++    if (ioctl( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
++    {
++        if (errno == EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++        return errno_to_status( errno );
++    }
++    if (prev_count) *prev_count = count;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    struct ntsync_sem_args args = {0};
++    if (ioctl( obj, NTSYNC_IOC_SEM_READ, &args ) < 0) return errno_to_status( errno );
++    info->CurrentCount = args.count;
++    info->MaximumCount = args.max;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
++{
++    __u32 prev;
++    if (ioctl( obj, NTSYNC_IOC_EVENT_SET, &prev ) < 0) return errno_to_status( errno );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
++{
++    __u32 prev;
++    if (ioctl( obj, NTSYNC_IOC_EVENT_RESET, &prev ) < 0) return errno_to_status( errno );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
++{
++    __u32 prev;
++    if (ioctl( obj, NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) return errno_to_status( errno );
++    if (prev_state) *prev_state = prev;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
++{
++    struct ntsync_event_args args = {0};
++    if (ioctl( obj, NTSYNC_IOC_EVENT_READ, &args ) < 0) return errno_to_status( errno );
++    info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
++    info->EventState = args.signaled;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
++{
++    struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
++    if (ioctl( obj, NTSYNC_IOC_MUTEX_UNLOCK, &args ) < 0)
++    {
++        if (errno == EOVERFLOW) return STATUS_MUTANT_LIMIT_EXCEEDED;
++        if (errno == EPERM) return STATUS_MUTANT_NOT_OWNED;
++        return errno_to_status( errno );
++    }
++    if (prev_count) *prev_count = 1 - args.count;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
++{
++    struct ntsync_mutex_args args = {0};
++    if (ioctl( obj, NTSYNC_IOC_MUTEX_READ, &args ) < 0)
++    {
++        if (errno == EOWNERDEAD)
++        {
++            info->AbandonedState = TRUE;
++            info->OwnedByCaller = FALSE;
++            info->CurrentCount = 1;
++            return STATUS_SUCCESS;
++        }
++        return errno_to_status( errno );
++    }
++    info->AbandonedState = FALSE;
++    info->OwnedByCaller = (args.owner == GetCurrentThreadId());
++    info->CurrentCount = 1 - args.count;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
++                                 int alert_fd, const LARGE_INTEGER *timeout )
++{
++    struct ntsync_wait_args args = {0};
++    unsigned long request;
++    struct timespec now;
++    int ret;
++
++    if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)
++    {
++        args.timeout = ~(__u64)0;
++    }
++    else if (timeout->QuadPart <= 0)
++    {
++        ULONGLONG ticks = 0 - (ULONGLONG)timeout->QuadPart;
++        clock_gettime( CLOCK_MONOTONIC, &now );
++        args.timeout = (ULONGLONG)now.tv_sec * 1000000000 + now.tv_nsec;
++        if (ticks > (INT64_MAX - args.timeout) / 100) args.timeout = INT64_MAX;
++        else args.timeout += ticks * 100;
++    }
++    else
++    {
++        ULONGLONG epoch = SECS_1601_TO_1970 * TICKSPERSEC;
++        ULONGLONG ticks = timeout->QuadPart > epoch ? timeout->QuadPart - epoch : 0;
++        args.timeout = ticks > INT64_MAX / 100 ? INT64_MAX : ticks * 100;
++        args.flags |= NTSYNC_WAIT_REALTIME;
++    }
++
++    args.objs = (uintptr_t)objs;
++    args.count = count;
++    args.owner = GetCurrentThreadId();
++    args.index = ~0u;
++    args.alert = alert_fd;
++
++    if (type != WaitAll || count == 1) request = NTSYNC_IOC_WAIT_ANY;
++    else request = NTSYNC_IOC_WAIT_ALL;
++
++    for (;;)
++    {
++        static const LARGE_INTEGER zero;
++
++        if (ioctl( device, request, &args ) < 0)
++        {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (!alert_fd || args.index != count) return type != WaitAll ? args.index : 0;
++
++        /* An APC can be cancelled after the alert. Keep the original deadline. */
++        ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
++        if (ret != STATUS_TIMEOUT) return ret;
++    }
++    if (errno == EOWNERDEAD) return STATUS_ABANDONED + (type != WaitAll ? args.index : 0);
++    if (errno == ETIMEDOUT) return STATUS_TIMEOUT;
++    if (errno == EINVAL && type == WaitAll) return STATUS_INVALID_PARAMETER;
++    return errno_to_status( errno );
++}
++#else /* __linux__ */
++
++static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
++                                 int alert_fd, const LARGE_INTEGER *timeout )
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++#endif /* __linux__ */
++
++
++/* Each cached fd has one reference for the handle and one per active operation.
++ * Close drops only the handle reference. A new object reusing that handle
++ * stays uncached until all waiters on the original fd have returned. */
++struct inproc_sync
++{
++    LONG           refcount;  /* reference count of the sync object */
++    int            fd;        /* unix file descriptor */
++    unsigned int   access;    /* handle access rights */
++    unsigned short type;      /* enum inproc_sync_type as short to save space */
++    unsigned short closed;    /* fd has been closed but sync is still referenced */
++};
++
++#define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
++#define INPROC_SYNC_CACHE_ENTRIES     128
++
++static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
++static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
++
++static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
++{
++    unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;
++    *entry = idx / INPROC_SYNC_CACHE_BLOCK_SIZE;
++    return idx % INPROC_SYNC_CACHE_BLOCK_SIZE;
++}
++
++static BOOL is_pseudo_handle( HANDLE handle )
++{
++    return ((ULONG)(ULONG_PTR)handle >= 0xfffffffa);
++}
++
++static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync *sync )
++{
++    unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
++    struct inproc_sync *cache;
++    int refcount;
++
++    /* don't cache pseudo-handles; waiting on them is pointless anyway */
++    if (is_pseudo_handle( handle ) || sync->type == INPROC_SYNC_DELEGATED) return sync;
++
++    if (entry >= INPROC_SYNC_CACHE_ENTRIES)
++    {
++        FIXME( "too many allocated handles, not caching %p\n", handle );
++        return sync;
++    }
++
++    if (!inproc_sync_cache[entry])  /* do we need to allocate a new block of entries? */
++    {
++        if (!entry) __atomic_store_n( &inproc_sync_cache[0], inproc_sync_cache_initial_block, __ATOMIC_RELEASE );
++        else
++        {
++            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
++            void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++            if (ptr == MAP_FAILED) return sync;
++            __atomic_store_n( &inproc_sync_cache[entry], ptr, __ATOMIC_RELEASE );
++        }
++    }
++
++    cache = &inproc_sync_cache[entry][idx];
++
++    if (InterlockedCompareExchange( &cache->refcount, 0, 0 ))
++    {
++        /* The handle is currently being used for another object (i.e. it was
++         * closed and then reused, but some thread is waiting on the old handle
++         * or otherwise simultaneously using the old object). We can't cache
++         * this object until the old one is completely destroyed. */
++        return sync;
++    }
++
++    cache->fd = sync->fd;
++    cache->access = sync->access;
++    cache->type = sync->type;
++    cache->closed = sync->closed;
++    /* Make sure we set the other members before the refcount; this store needs
++     * release semantics [paired with the load in get_cached_inproc_sync()].
++     * Set the refcount to 2 (one for the handle, one for the caller). */
++    refcount = InterlockedExchange( &cache->refcount, 2 );
++    assert( !refcount );
++
++    assert( sync->refcount == 1 );
++    memset( sync, 0, sizeof(*sync) );
++
++    return cache;
++}
++
++/* returns the previous value */
++static inline LONG interlocked_inc_if_nonzero( LONG *dest )
++{
++    LONG val, tmp;
++    for (val = __atomic_load_n( dest, __ATOMIC_RELAXED );; val = tmp)
++    {
++        if (!val || (tmp = InterlockedCompareExchange( dest, val + 1, val )) == val)
++            break;
++    }
++    return val;
++}
++
++static void release_inproc_sync( struct inproc_sync *sync )
++{
++    /* save the fd now; as soon as the refcount hits 0 we cannot
++     * access the cache anymore */
++    int fd = sync->fd;
++    LONG ref = InterlockedDecrement( &sync->refcount );
++
++    assert( ref >= 0 );
++    if (!ref) close( fd );
++}
++
++static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
++{
++    unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
++    struct inproc_sync *cache;
++
++    if (entry >= INPROC_SYNC_CACHE_ENTRIES) return NULL;
++    if (!(cache = __atomic_load_n( &inproc_sync_cache[entry], __ATOMIC_ACQUIRE ))) return NULL;
++    cache += idx;
++
++    /* this load needs acquire semantics [paired with the store in
++     * cache_inproc_sync()] */
++    if (!interlocked_inc_if_nonzero( &cache->refcount )) return NULL;
++
++    if (__atomic_load_n( &cache->closed, __ATOMIC_ACQUIRE ))
++    {
++        /* The object is still being used, but "handle" has been closed. The
++         * handle value might have been reused for another object in the
++         * meantime, in which case we have to report that valid object, so
++         * force the caller to check the server. */
++        release_inproc_sync( cache );
++        return NULL;
++    }
++
++    return cache;
++}
++
++/* fd_cache_mutex must be held to avoid races with other thread receiving fds */
++static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync )
++{
++    NTSTATUS ret;
++
++    SERVER_START_REQ( get_inproc_sync_fd )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        if (!(ret = wine_server_call( req )))
++        {
++            obj_handle_t fd_handle;
++            sync->refcount = 1;
++            sync->fd = receive_fd( &fd_handle );
++            assert( fd_handle == wine_server_obj_handle( handle ) );
++            if (sync->fd < 0) ret = STATUS_TOO_MANY_OPENED_FILES;
++            sync->access = reply->access;
++            sync->type = reply->type;
++            sync->closed = 0;
++        }
++    }
++    SERVER_END_REQ;
++
++    return ret;
++}
++
++/* returns a pointer to a cache entry; if the object could not be cached,
++ * returns "cache" instead, which should be allocated on stack */
++static NTSTATUS get_inproc_sync( HANDLE handle, enum inproc_sync_type desired_type, ACCESS_MASK desired_access,
++                                 struct inproc_sync *stack, struct inproc_sync **out )
++{
++    struct inproc_sync *sync;
++    sigset_t sigset;
++    NTSTATUS ret;
++
++    /* try to find it in the cache already */
++    if (!(sync = get_cached_inproc_sync( handle )))
++    {
++        /* We need to use fd_cache_mutex here to protect against races with
++         * other threads trying to receive fds for the fd cache,
++         * and we need to use an uninterrupted section to prevent reentrancy.
++         * We also need fd_cache_mutex to protect against the same race with
++         * NtClose, that is, to prevent the object from being cached again between
++         * close_inproc_sync() and close_handle.
++         *
++         * The mutex also protects cache_inproc_sync(). Accessing the cache is
++         * done without a lock, but populating it currently is not. */
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++        if (!(sync = get_cached_inproc_sync( handle )))
++        {
++            if ((ret = get_server_inproc_sync( handle, stack )))
++            {
++                server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++                return ret;
++            }
++            sync = cache_inproc_sync( handle, stack );
++        }
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    }
++
++    if (desired_type != INPROC_SYNC_UNKNOWN && desired_type != sync->type)
++    {
++        release_inproc_sync( sync );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    if ((sync->access & desired_access) != desired_access)
++    {
++        release_inproc_sync( sync );
++        return STATUS_ACCESS_DENIED;
++    }
++
++    *out = sync;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS check_signal_access( struct inproc_sync *sync )
++{
++    switch (sync->type)
++    {
++    case INPROC_SYNC_DELEGATED:
++    case INPROC_SYNC_QUEUE:
++    case INPROC_SYNC_INTERNAL:
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    case INPROC_SYNC_EVENT:
++        if (!(sync->access & EVENT_MODIFY_STATE)) return STATUS_ACCESS_DENIED;
++        return STATUS_SUCCESS;
++    case INPROC_SYNC_MUTEX:
++        if (!(sync->access & SYNCHRONIZE)) return STATUS_ACCESS_DENIED;
++        return STATUS_SUCCESS;
++    case INPROC_SYNC_SEMAPHORE:
++        if (!(sync->access & SEMAPHORE_MODIFY_STATE)) return STATUS_ACCESS_DENIED;
++        return STATUS_SUCCESS;
++    }
++
++    assert( 0 );
++    return STATUS_OBJECT_TYPE_MISMATCH;
++}
++
++/* caller must hold fd_cache_mutex */
++void close_inproc_sync( HANDLE handle )
++{
++    struct inproc_sync *cache;
++
++    if (!do_ntsync()) return;
++    if ((cache = get_cached_inproc_sync( handle )))
++    {
++        __atomic_store_n( &cache->closed, 1, __ATOMIC_RELEASE );
++        /* once for the reference we just grabbed, and once for the handle */
++        release_inproc_sync( cache );
++        release_inproc_sync( cache );
++    }
++}
++
++NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *prev_count )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
++    ret = linux_query_semaphore_obj( sync->fd, info );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = linux_set_event_obj( sync->fd, prev_state );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = linux_reset_event_obj( sync->fd, prev_state );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
++    ret = linux_pulse_event_obj( sync->fd, prev_state );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
++    ret = linux_query_event_obj( sync->fd, info );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, 0, &stack, &sync ))) return ret;
++    ret = linux_release_mutex_obj( sync->fd, prev_count );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info )
++{
++    struct inproc_sync stack, *sync;
++    NTSTATUS ret;
++
++
++    if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, MUTANT_QUERY_STATE, &stack, &sync ))) return ret;
++    ret = linux_query_mutex_obj( sync->fd, info );
++    release_inproc_sync( sync );
++    return ret;
++}
++
++
++static NTSTATUS get_inproc_alert_fd( int *out )
++{
++    struct ntdll_thread_data *data = ntdll_get_thread_data();
++    sigset_t sigset;
++    NTSTATUS ret = STATUS_SUCCESS;
++
++    if (data->inproc_alert_fd < 0)
++    {
++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++        SERVER_START_REQ( get_inproc_alert_fd )
++        {
++            if (!(ret = wine_server_call( req )))
++            {
++                obj_handle_t tag;
++                int fd = receive_fd( &tag );
++                assert( tag == GetCurrentThreadId() );
++                /* Zero denotes "no alert" in the kernel ABI. */
++                if (!fd)
++                {
++                    fd = fcntl( 0, F_DUPFD_CLOEXEC, 1 );
++                    close( 0 );
++                }
++                if (fd < 0) ret = STATUS_TOO_MANY_OPENED_FILES;
++                else data->inproc_alert_fd = fd;
++            }
++        }
++        SERVER_END_REQ;
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    }
++    *out = data->inproc_alert_fd;
++    return ret;
++}
++
++static void set_inproc_msgwait( int active )
++{
++    SERVER_START_REQ( inproc_msgwait )
++    {
++        req->in_msgwait = active;
++        wine_server_call( req );
++    }
++    SERVER_END_REQ;
++}
++
++NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
++                      BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    struct inproc_sync *syncs[MAXIMUM_WAIT_OBJECTS], stack[MAXIMUM_WAIT_OBJECTS];
++    int objs[MAXIMUM_WAIT_OBJECTS] = {0}, alert_fd = 0;
++    BOOL msgwait = FALSE;
++    unsigned int i;
++    NTSTATUS ret;
++
++    assert( count <= ARRAY_SIZE(syncs) );
++    for (i = 0; i < count; ++i)
++    {
++        ret = get_inproc_sync( handles[i], INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack[i], &syncs[i] );
++        /* Private async and completion handles require server-side satisfaction.
++         * Never let the server consume stale local copies of kernel objects. */
++        if (ret == STATUS_NOT_IMPLEMENTED && count > 1) ret = STATUS_OBJECT_TYPE_MISMATCH;
++        if (ret) goto done;
++        objs[i] = syncs[i]->fd;
++        if (syncs[i]->type == INPROC_SYNC_QUEUE) msgwait = TRUE;
++    }
++    if (alertable && (ret = get_inproc_alert_fd( &alert_fd ))) goto done;
++    if (msgwait) set_inproc_msgwait( 1 );
++    ret = linux_wait_objs( ntsync_device, count, objs, type, alert_fd, timeout );
++    if (msgwait) set_inproc_msgwait( 0 );
++done:
++    while (i) release_inproc_sync( syncs[--i] );
++    return ret;
++}
++
++NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
++                                 const LARGE_INTEGER *timeout )
++{
++    struct inproc_sync stack_signal, stack_wait, *signal_sync, *wait_sync;
++    int alert_fd = 0;
++    NTSTATUS ret;
++
++    if ((ret = get_inproc_sync( signal, INPROC_SYNC_UNKNOWN, 0, &stack_signal, &signal_sync ))) return ret;
++    if ((ret = check_signal_access( signal_sync ))) goto done;
++    if ((ret = get_inproc_sync( wait, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack_wait, &wait_sync ))) goto done;
++    if (alertable && (ret = get_inproc_alert_fd( &alert_fd ))) goto release_wait;
++
++    /* Both references and the alert fd must be valid before changing the signal object. */
++    switch (signal_sync->type)
++    {
++    case INPROC_SYNC_EVENT:     ret = linux_set_event_obj( signal_sync->fd, NULL ); break;
++    case INPROC_SYNC_MUTEX:     ret = linux_release_mutex_obj( signal_sync->fd, NULL ); break;
++    case INPROC_SYNC_SEMAPHORE: ret = linux_release_semaphore_obj( signal_sync->fd, 1, NULL ); break;
++    default: ret = STATUS_OBJECT_TYPE_MISMATCH; break;
++    }
++    if (!ret)
++    {
++        if (wait_sync->type == INPROC_SYNC_QUEUE) set_inproc_msgwait( 1 );
++        ret = linux_wait_objs( ntsync_device, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
++        if (wait_sync->type == INPROC_SYNC_QUEUE) set_inproc_msgwait( 0 );
++    }
++release_wait:
++    release_inproc_sync( wait_sync );
++done:
++    release_inproc_sync( signal_sync );
++    return ret;
++}
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index f24c32ef..e8b1fe3 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2361,8 +2361,11 @@ static void start_main_thread(void)
+     dbg_init();
+     startup_info_size = server_init_process();
+     hacks_init();
+-    fsync_init();
+-    esync_init();
++    if (!do_ntsync())
++    {
++        fsync_init();
++        esync_init();
++    }
+     virtual_map_user_shared_data();
+     init_cpu_info();
+     init_files();
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index bfe33d9..38c8a17 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1641,6 +1641,12 @@ size_t server_init_process(void)
+         ret = wine_server_call( req );
+         pid               = reply->pid;
+         tid               = reply->tid;
++        if (!ret && reply->ntsync)
++        {
++            obj_handle_t tag;
++            ntsync_device = receive_fd( &tag );
++            if (ntsync_device < 0 || tag != tid) server_protocol_error( "invalid ntsync device fd\n" );
++        }
+         peb->SessionId    = reply->session_id;
+         info_size         = reply->info_size;
+         server_start_time = reply->server_start;
+@@ -1796,7 +1802,10 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+     /* always remove the cached fd; if the server request fails we'll just
+      * retrieve it again */
+     if (options & DUPLICATE_CLOSE_SOURCE)
++    {
++        close_inproc_sync( source );
+         fd = remove_fd_from_cache( source );
++    }
+ 
+     SERVER_START_REQ( dup_handle )
+     {
+@@ -1856,6 +1865,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+ 
+     /* always remove the cached fd; if the server request fails we'll just
+      * retrieve it again */
++    close_inproc_sync( handle );
+     fd = remove_fd_from_cache( handle );
+ 
+     if (do_fsync())
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 5addc7f..ff82510 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -351,6 +351,13 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
+ 
+     if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+ 
++    if (do_ntsync())
++    {
++        ret = inproc_query_semaphore( handle, out );
++        if (!ret && ret_len) *ret_len = sizeof(*out);
++        return ret;
++    }
++
+     if (do_fsync())
+         return fsync_query_semaphore( handle, info, ret_len );
+ 
+@@ -379,6 +386,9 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, ULONG count, ULONG *previous
+ {
+     unsigned int ret;
+ 
++    if (do_ntsync())
++        return inproc_release_semaphore( handle, count, previous );
++
+     if (do_fsync())
+         return fsync_release_semaphore( handle, count, previous );
+ 
+@@ -475,6 +485,9 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
+     /* This comment is a dummy to make sure this patch applies in the right place. */
+     unsigned int ret;
+ 
++    if (do_ntsync())
++        return inproc_set_event( handle, prev_state );
++
+     if (do_fsync())
+         return fsync_set_event( handle, prev_state );
+ 
+@@ -501,6 +514,9 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
+     /* This comment is a dummy to make sure this patch applies in the right place. */
+     unsigned int ret;
+ 
++    if (do_ntsync())
++        return inproc_reset_event( handle, prev_state );
++
+     if (do_fsync())
+         return fsync_reset_event( handle, prev_state );
+ 
+@@ -537,6 +553,9 @@ NTSTATUS WINAPI NtPulseEvent( HANDLE handle, LONG *prev_state )
+ {
+     unsigned int ret;
+ 
++    if (do_ntsync())
++        return inproc_pulse_event( handle, prev_state );
++
+     if (do_fsync())
+         return fsync_pulse_event( handle, prev_state );
+ 
+@@ -574,6 +593,13 @@ NTSTATUS WINAPI NtQueryEvent( HANDLE handle, EVENT_INFORMATION_CLASS class,
+ 
+     if (len != sizeof(EVENT_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+ 
++    if (do_ntsync())
++    {
++        ret = inproc_query_event( handle, out );
++        if (!ret && ret_len) *ret_len = sizeof(*out);
++        return ret;
++    }
++
+     if (do_fsync())
+         return fsync_query_event( handle, info, ret_len );
+ 
+@@ -668,6 +694,9 @@ NTSTATUS WINAPI NtReleaseMutant( HANDLE handle, LONG *prev_count )
+ {
+     unsigned int ret;
+ 
++    if (do_ntsync())
++        return inproc_release_mutex( handle, prev_count );
++
+     if (do_fsync())
+         return fsync_release_mutex( handle, prev_count );
+ 
+@@ -704,6 +733,13 @@ NTSTATUS WINAPI NtQueryMutant( HANDLE handle, MUTANT_INFORMATION_CLASS class,
+ 
+     if (len != sizeof(MUTANT_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+ 
++    if (do_ntsync())
++    {
++        ret = inproc_query_mutex( handle, out );
++        if (!ret && ret_len) *ret_len = sizeof(*out);
++        return ret;
++    }
++
+     if (do_fsync())
+         return fsync_query_mutex( handle, info, ret_len );
+ 
+@@ -1568,6 +1604,12 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, BO
+ 
+     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
+ 
++    if (do_ntsync())
++    {
++        NTSTATUS ret = inproc_wait( count, handles, wait_any ? WaitAny : WaitAll, alertable, timeout );
++        if (ret != STATUS_NOT_IMPLEMENTED) return ret;
++    }
++
+     if (do_fsync())
+     {
+         NTSTATUS ret = fsync_wait_objects( count, handles, wait_any, alertable, timeout );
+@@ -1617,6 +1659,9 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+     select_op_t select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
+ 
++    if (do_ntsync())
++        return inproc_signal_and_wait( signal, wait, alertable, timeout );
++
+     if (do_fsync())
+         return fsync_signal_and_wait( signal, wait, alertable, timeout );
+ 
+@@ -1665,6 +1710,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+     /* if alertable, we need to query the server */
+     if (alertable)
+     {
++        if (do_ntsync()) return inproc_wait( 0, NULL, WaitAny, TRUE, timeout );
++
+         if (do_fsync())
+         {
+             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
+@@ -2042,7 +2089,7 @@ NTSTATUS WINAPI NtRemoveIoCompletion( HANDLE handle, ULONG_PTR *key, ULONG_PTR *
+ 
+     TRACE( "(%p, %p, %p, %p, %p)\n", handle, key, value, io, timeout );
+ 
+-    if (timeout && !timeout->QuadPart && (do_esync() || do_fsync()))
++    if (timeout && !timeout->QuadPart && (do_ntsync() || do_esync() || do_fsync()))
+     {
+         status = NtWaitForSingleObject( handle, FALSE, timeout );
+         if (status != WAIT_OBJECT_0) return status;
+@@ -2095,7 +2142,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
+ 
+     TRACE( "%p %p %u %p %p %u\n", handle, info, (int)count, written, timeout, alertable );
+ 
+-    if (timeout && !timeout->QuadPart && (do_esync() || do_fsync()))
++    if (timeout && !timeout->QuadPart && (do_ntsync() || do_esync() || do_fsync()))
+     {
+         status = NtWaitForSingleObject( handle, alertable, timeout );
+         if (status != WAIT_OBJECT_0) goto done;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index a8dc369..b714278 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1113,6 +1113,7 @@ static void contexts_from_server( CONTEXT *context, context_t server_contexts[2]
+  */
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
++    if (ntdll_get_thread_data()->inproc_alert_fd >= 0) close( ntdll_get_thread_data()->inproc_alert_fd );
+     close( ntdll_get_thread_data()->wait_fd[0] );
+     close( ntdll_get_thread_data()->wait_fd[1] );
+     close( ntdll_get_thread_data()->reply_fd );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 83ddb04..da836cc 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -103,6 +103,7 @@ struct ntdll_thread_data
+ {
+     void              *cpu_data[16];  /* reserved for CPU-specific data */
+     void              *kernel_stack;  /* stack for thread startup and kernel syscalls */
++    int                inproc_alert_fd;
+     int                esync_apc_fd;  /* fd to wait on for user APCs */
+     int               *fsync_apc_futex;
+     int                request_fd;    /* fd for sending server requests */
+@@ -194,6 +195,25 @@ extern struct ldt_copy __wine_ldt_copy;
+ #endif
+ 
+ extern BOOL ac_odyssey;
++/* Kernel synchronization and the shared server descriptor socket. */
++extern int ntsync_device;
++static inline BOOL do_ntsync(void) { return ntsync_device >= 0; }
++extern pthread_mutex_t fd_cache_mutex;
++extern int receive_fd( obj_handle_t *handle );
++extern void close_inproc_sync( HANDLE handle );
++extern NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *prev_count );
++extern NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATION *info );
++extern NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state );
++extern NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state );
++extern NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state );
++extern NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info );
++extern NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count );
++extern NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *info );
++extern NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
++                             BOOLEAN alertable, const LARGE_INTEGER *timeout );
++extern NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
++                                        const LARGE_INTEGER *timeout );
++
+ extern BOOL fsync_simulate_sched_quantum;
+ extern BOOL alert_simulate_sched_quantum;
+ extern BOOL fsync_yield_to_waiters;
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 7014c07..afa4858 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4203,6 +4203,7 @@ static TEB *init_teb( void *ptr, BOOL is_wow )
+     teb->StaticUnicodeString.Buffer = teb->StaticUnicodeBuffer;
+     teb->StaticUnicodeString.MaximumLength = sizeof(teb->StaticUnicodeBuffer);
+     thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
++    thread_data->inproc_alert_fd = -1;
+     thread_data->esync_apc_fd = -1;
+     thread_data->fsync_apc_futex = NULL;
+     thread_data->request_fd = -1;
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 15a8ea8..dd305c5 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -901,6 +901,7 @@ SOURCES = \
+ 	wine/irpcss.idl \
+ 	wine/itss.idl \
+ 	wine/list.h \
++	wine/ntsync.h \
+ 	wine/mfinternal.idl \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+diff --git a/include/wine/ntsync.h b/include/wine/ntsync.h
+new file mode 100644
+index 0000000..6d06793
+--- /dev/null
++++ b/include/wine/ntsync.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Kernel support for NT synchronization primitive emulation
++ *
++ * Copyright (C) 2021-2022 Elizabeth Figura <zfigura@codeweavers.com>
++ */
++
++#ifndef __LINUX_NTSYNC_H
++#define __LINUX_NTSYNC_H
++
++#include <linux/types.h>
++
++struct ntsync_sem_args {
++	__u32 count;
++	__u32 max;
++};
++
++struct ntsync_mutex_args {
++	__u32 owner;
++	__u32 count;
++};
++
++struct ntsync_event_args {
++	__u32 manual;
++	__u32 signaled;
++};
++
++#define NTSYNC_WAIT_REALTIME	0x1
++
++struct ntsync_wait_args {
++	__u64 timeout;
++	__u64 objs;
++	__u32 count;
++	__u32 index;
++	__u32 flags;
++	__u32 owner;
++	__u32 alert;
++	__u32 pad;
++};
++
++#define NTSYNC_MAX_WAIT_COUNT 64
++
++#define NTSYNC_IOC_CREATE_SEM		_IOW ('N', 0x80, struct ntsync_sem_args)
++#define NTSYNC_IOC_WAIT_ANY		_IOWR('N', 0x82, struct ntsync_wait_args)
++#define NTSYNC_IOC_WAIT_ALL		_IOWR('N', 0x83, struct ntsync_wait_args)
++#define NTSYNC_IOC_CREATE_MUTEX		_IOW ('N', 0x84, struct ntsync_mutex_args)
++#define NTSYNC_IOC_CREATE_EVENT		_IOW ('N', 0x87, struct ntsync_event_args)
++
++#define NTSYNC_IOC_SEM_RELEASE		_IOWR('N', 0x81, __u32)
++#define NTSYNC_IOC_MUTEX_UNLOCK		_IOWR('N', 0x85, struct ntsync_mutex_args)
++#define NTSYNC_IOC_MUTEX_KILL		_IOW ('N', 0x86, __u32)
++#define NTSYNC_IOC_EVENT_SET		_IOR ('N', 0x88, __u32)
++#define NTSYNC_IOC_EVENT_RESET		_IOR ('N', 0x89, __u32)
++#define NTSYNC_IOC_EVENT_PULSE		_IOR ('N', 0x8a, __u32)
++#define NTSYNC_IOC_SEM_READ		_IOR ('N', 0x8b, struct ntsync_sem_args)
++#define NTSYNC_IOC_MUTEX_READ		_IOR ('N', 0x8c, struct ntsync_mutex_args)
++#define NTSYNC_IOC_EVENT_READ		_IOR ('N', 0x8d, struct ntsync_event_args)
++
++#endif
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 72b1c62..e529ab8 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1075,7 +1075,9 @@ struct init_first_thread_reply
+     timeout_t    server_start;
+     unsigned int session_id;
+     data_size_t  info_size;
++    int          ntsync;
+     /* VARARG(machines,ushorts); */
++    char __pad_36[4];
+ };
+ 
+ 
+@@ -5880,6 +5882,50 @@ struct get_next_thread_reply
+     char __pad_12[4];
+ };
+ 
++enum inproc_sync_type
++{
++    INPROC_SYNC_UNKNOWN,
++    INPROC_SYNC_INTERNAL,
++    INPROC_SYNC_EVENT,
++    INPROC_SYNC_MUTEX,
++    INPROC_SYNC_SEMAPHORE,
++    INPROC_SYNC_QUEUE,
++    INPROC_SYNC_DELEGATED,
++};
++
++
++struct get_inproc_sync_fd_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++};
++struct get_inproc_sync_fd_reply
++{
++    struct reply_header __header;
++    int          type;
++    unsigned int access;
++};
++
++struct get_inproc_alert_fd_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++};
++struct get_inproc_alert_fd_reply
++{
++    struct reply_header __header;
++};
++
++struct inproc_msgwait_request
++{
++    struct request_header __header;
++    int          in_msgwait;
++};
++struct inproc_msgwait_reply
++{
++    struct reply_header __header;
++};
++
+ enum esync_type
+ {
+     ESYNC_SEMAPHORE = 1,
+@@ -6356,6 +6402,9 @@ enum request
+     REQ_suspend_process,
+     REQ_resume_process,
+     REQ_get_next_thread,
++    REQ_get_inproc_sync_fd,
++    REQ_get_inproc_alert_fd,
++    REQ_inproc_msgwait,
+     REQ_create_esync,
+     REQ_open_esync,
+     REQ_get_esync_fd,
+@@ -6664,6 +6713,9 @@ union generic_request
+     struct suspend_process_request suspend_process_request;
+     struct resume_process_request resume_process_request;
+     struct get_next_thread_request get_next_thread_request;
++    struct get_inproc_sync_fd_request get_inproc_sync_fd_request;
++    struct get_inproc_alert_fd_request get_inproc_alert_fd_request;
++    struct inproc_msgwait_request inproc_msgwait_request;
+     struct create_esync_request create_esync_request;
+     struct open_esync_request open_esync_request;
+     struct get_esync_fd_request get_esync_fd_request;
+@@ -6970,6 +7022,9 @@ union generic_reply
+     struct suspend_process_reply suspend_process_reply;
+     struct resume_process_reply resume_process_reply;
+     struct get_next_thread_reply get_next_thread_reply;
++    struct get_inproc_sync_fd_reply get_inproc_sync_fd_reply;
++    struct get_inproc_alert_fd_reply get_inproc_alert_fd_reply;
++    struct inproc_msgwait_reply inproc_msgwait_reply;
+     struct create_esync_reply create_esync_reply;
+     struct open_esync_reply open_esync_reply;
+     struct get_esync_fd_reply get_esync_fd_reply;
+@@ -6985,7 +7040,7 @@ union generic_reply
+ 
+ /* ### protocol_version begin ### */
+ 
+-#define SERVER_PROTOCOL_VERSION 809
++#define SERVER_PROTOCOL_VERSION 811
+ 
+ /* ### protocol_version end ### */
+ 
+diff --git a/server/Makefile.in b/server/Makefile.in
+index a98615c..5cbc67d 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -12,6 +12,7 @@ SOURCES = \
+ 	device.c \
+ 	directory.c \
+ 	esync.c \
++	inproc_sync.c \
+ 	event.c \
+ 	fd.c \
+ 	file.c \
+diff --git a/server/change.c b/server/change.c
+index 8a97b66..846ae4d 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -127,7 +127,8 @@ static const struct object_ops dir_ops =
+     no_open_file,             /* open_file */
+     no_kernel_obj_list,       /* get_kernel_obj_list */
+     dir_close_handle,         /* close_handle */
+-    dir_destroy               /* destroy */
++    dir_destroy,              /* destroy */
++    get_fd_inproc_sync        /* get_inproc_sync_fd */
+ };
+ 
+ static int dir_get_poll_events( struct fd *fd );
+diff --git a/server/completion.c b/server/completion.c
+index 580f83b..9d74aed 100644
+--- a/server/completion.c
++++ b/server/completion.c
+@@ -158,6 +158,7 @@ static void completion_wait_satisfied( struct object *obj, struct wait_queue_ent
+     if (list_empty( &wait->completion->queue ))
+     {
+         if (do_esync()) esync_clear( wait->completion->esync_fd );
++        if (do_ntsync()) set_inproc_event( &wait->completion->obj.inproc_sync, 0 );
+         if (do_fsync()) fsync_clear( &wait->completion->obj );
+     }
+     if (wait->msg) free( wait->msg );
+@@ -310,12 +311,13 @@ static struct completion *create_completion( struct object *root, const struct u
+             list_init( &completion->queue );
+             list_init( &completion->wait_queue );
+             completion->depth = 0;
++            init_inproc_event( &completion->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+             completion->closed = 0;
++            if (do_esync()) completion->esync_fd = esync_create_fd( 0, 0 );
++            completion->fsync_idx = 0;
++            if (do_fsync()) completion->fsync_idx = fsync_alloc_shm( 0, 0 );
+         }
+     }
+-    if (do_esync()) completion->esync_fd = esync_create_fd( 0, 0 );
+-    completion->fsync_idx = 0;
+-    if (do_fsync()) completion->fsync_idx = fsync_alloc_shm( 0, 0 );
+     return completion;
+ }
+ 
+@@ -430,6 +432,7 @@ DECL_HANDLER(remove_completion)
+         if (list_empty( &completion->queue ))
+         {
+             if (do_esync()) esync_clear( completion->esync_fd );
++            if (do_ntsync()) set_inproc_event( &completion->obj.inproc_sync, 0 );
+             if (do_fsync()) fsync_clear( &completion->obj );
+         }
+     }
+diff --git a/server/console.c b/server/console.c
+index 9084e5a..1a2cf11 100644
+--- a/server/console.c
++++ b/server/console.c
+@@ -74,6 +74,7 @@ static struct object *console_lookup_name( struct object *obj, struct unicode_st
+ static struct object *console_open_file( struct object *obj, unsigned int access,
+                                          unsigned int sharing, unsigned int options );
+ static int console_add_queue( struct object *obj, struct wait_queue_entry *entry );
++static int console_get_inproc_sync( struct object *obj );
+ 
+ static const struct object_ops console_ops =
+ {
+@@ -98,7 +99,8 @@ static const struct object_ops console_ops =
+     console_open_file,                /* open_file */
+     no_kernel_obj_list,               /* get_kernel_obj_list */
+     no_close_handle,                  /* close_handle */
+-    console_destroy                   /* destroy */
++    console_destroy,                  /* destroy */
++    console_get_inproc_sync           /* get_inproc_sync_fd */
+ };
+ 
+ static enum server_fd_type console_get_fd_type( struct fd *fd );
+@@ -252,7 +254,8 @@ static const struct object_ops screen_buffer_ops =
+     screen_buffer_open_file,          /* open_file */
+     no_kernel_obj_list,               /* get_kernel_obj_list */
+     no_close_handle,                  /* close_handle */
+-    screen_buffer_destroy             /* destroy */
++    screen_buffer_destroy,            /* destroy */
++    console_get_inproc_sync           /* get_inproc_sync_fd */
+ };
+ 
+ static void screen_buffer_write( struct fd *fd, struct async *async, file_pos_t pos );
+@@ -342,7 +345,8 @@ static const struct object_ops console_input_ops =
+     console_input_open_file,          /* open_file */
+     no_kernel_obj_list,               /* get_kernel_obj_list */
+     no_close_handle,                  /* close_handle */
+-    console_input_destroy             /* destroy */
++    console_input_destroy,            /* destroy */
++    console_get_inproc_sync           /* get_inproc_sync_fd */
+ };
+ 
+ static void console_input_read( struct fd *fd, struct async *async, file_pos_t pos );
+@@ -401,7 +405,8 @@ static const struct object_ops console_output_ops =
+     console_output_open_file,         /* open_file */
+     no_kernel_obj_list,               /* get_kernel_obj_list */
+     no_close_handle,                  /* close_handle */
+-    console_output_destroy            /* destroy */
++    console_output_destroy,           /* destroy */
++    console_get_inproc_sync           /* get_inproc_sync_fd */
+ };
+ 
+ static void console_output_write( struct fd *fd, struct async *async, file_pos_t pos );
+@@ -487,10 +492,8 @@ static struct list screen_buffer_list = LIST_INIT(screen_buffer_list);
+ static int queue_host_ioctl( struct console_server *server, unsigned int code, unsigned int output,
+                              struct async *async, struct async_queue *queue );
+ 
+-static int console_add_queue( struct object *obj, struct wait_queue_entry *entry )
++static void start_console_input( struct console *console )
+ {
+-    struct console *console = (struct console*)obj;
+-    assert( obj->ops == &console_ops );
+     /* before waiting, ensure conhost's input thread has been started */
+     if (console->server && !console->server->once_input)
+     {
+@@ -498,7 +501,29 @@ static int console_add_queue( struct object *obj, struct wait_queue_entry *entry
+         if (console->server->term_fd == -1)
+             queue_host_ioctl( console->server, IOCTL_CONDRV_PEEK, 0, NULL, NULL );
+     }
+-    return add_queue( &console->obj, entry );
++}
++
++static int console_get_inproc_sync( struct object *obj )
++{
++    struct console *console;
++
++    if (obj->ops == &console_ops) console = (struct console *)obj;
++    else if (obj->ops == &screen_buffer_ops) console = ((struct screen_buffer *)obj)->input;
++    else console = current->process->console;
++    if (!console || (obj->ops == &console_output_ops && !console->active))
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return -1;
++    }
++    start_console_input( console );
++    return get_inproc_sync_fd( &console->obj.inproc_sync );
++}
++
++static int console_add_queue( struct object *obj, struct wait_queue_entry *entry )
++{
++    assert( obj->ops == &console_ops );
++    start_console_input( (struct console *)obj );
++    return add_queue( obj, entry );
+ }
+ 
+ static int console_signaled( struct object *obj, struct wait_queue_entry *entry )
+@@ -555,6 +580,7 @@ static struct object *create_console(void)
+ 
+     console->renderer      = NULL;
+     console->signaled      = 0;
++    init_inproc_event( &console->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     console->active        = NULL;
+     console->server        = NULL;
+     console->fd            = NULL;
+@@ -614,6 +640,8 @@ static void disconnect_console_server( struct console_server *server )
+         fsync_clear( &server->obj );
+     if (do_esync())
+         esync_clear( server->esync_fd );
++    if (do_ntsync())
++        set_inproc_event( &server->obj.inproc_sync, 0 );
+     while (!list_empty( &server->read_queue ))
+     {
+         struct console_host_ioctl *call = LIST_ENTRY( list_head( &server->read_queue ), struct console_host_ioctl, entry );
+@@ -984,6 +1012,7 @@ static struct object *create_console_server( void )
+         return NULL;
+     }
+     allow_fd_caching(server->fd);
++    init_inproc_event( &server->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     server->esync_fd = -1;
+     server->fsync_idx = 0;
+ 
+@@ -1579,7 +1608,11 @@ DECL_HANDLER(get_next_console_request)
+ 
+     if (!server->console->renderer) server->console->renderer = current;
+ 
+-    if (!req->signal) server->console->signaled = 0;
++    if (!req->signal)
++    {
++        server->console->signaled = 0;
++        if (do_ntsync()) set_inproc_event( &server->console->obj.inproc_sync, 0 );
++    }
+     else if (!server->console->signaled)
+     {
+         server->console->signaled = 1;
+@@ -1609,6 +1642,8 @@ DECL_HANDLER(get_next_console_request)
+             fsync_clear( &server->obj );
+         if (do_esync() && list_empty( &server->queue ))
+             esync_clear( server->esync_fd );
++        if (do_ntsync() && list_empty( &server->queue ))
++            set_inproc_event( &server->obj.inproc_sync, 0 );
+     }
+ 
+     if (ioctl)
+@@ -1698,6 +1733,8 @@ DECL_HANDLER(get_next_console_request)
+         fsync_clear( &server->obj );
+     if (do_esync() && list_empty( &server->queue ))
+         esync_clear( server->esync_fd );
++    if (do_ntsync() && list_empty( &server->queue ))
++        set_inproc_event( &server->obj.inproc_sync, 0 );
+ 
+     release_object( server );
+ }
+diff --git a/server/debugger.c b/server/debugger.c
+index 39e1440..7c6a763 100644
+--- a/server/debugger.c
++++ b/server/debugger.c
+@@ -239,11 +239,20 @@ static void alloc_event_handles( struct debug_event *event, struct process *proc
+     clear_error();  /* ignore errors, simply set handles to 0 */
+ }
+ 
++static struct debug_event *find_event_to_send( struct debug_obj *debug_obj );
++
++static void update_debug_sync( struct debug_obj *debug_obj )
++{
++    if (do_ntsync())
++        set_inproc_event( &debug_obj->obj.inproc_sync, find_event_to_send( debug_obj ) != NULL );
++}
++
+ /* unlink the first event from the queue */
+ static void unlink_event( struct debug_obj *debug_obj, struct debug_event *event )
+ {
+     list_remove( &event->entry );
+     if (event->sender->process->debug_event == event) event->sender->process->debug_event = NULL;
++    update_debug_sync( debug_obj );
+     release_object( event );
+ }
+ 
+@@ -278,6 +287,7 @@ static void delay_event( struct debug_obj *debug_obj, struct debug_event *event
+ {
+     event->state = EVENT_DELAYED;
+     if (event->sender->process->debug_event == event) event->sender->process->debug_event = NULL;
++    update_debug_sync( debug_obj );
+ }
+ 
+ /* find the next event that we can send to the debugger */
+@@ -365,6 +375,7 @@ static struct debug_obj *create_debug_obj( struct object *root, const struct uni
+         {
+             debug_obj->flags = flags;
+             list_init( &debug_obj->event_queue );
++            init_inproc_event( &debug_obj->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+         }
+     }
+     return debug_obj;
+@@ -432,6 +443,7 @@ static struct debug_event *alloc_debug_event( struct thread *thread, int code, c
+     /* build the event */
+     if (!(event = alloc_object( &debug_event_ops ))) return NULL;
+     event->state     = EVENT_QUEUED;
++    init_inproc_event( &event->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     event->sender    = (struct thread *)grab_object( thread );
+     event->file      = NULL;
+     memset( &event->data, 0, sizeof(event->data) );
+@@ -569,6 +581,7 @@ DECL_HANDLER(wait_debug_event)
+     {
+         event->state = EVENT_SENT;
+         event->sender->process->debug_event = event;
++        update_debug_sync( debug_obj );
+         reply->pid = get_process_id( event->sender->process );
+         reply->tid = get_thread_id( event->sender );
+         alloc_event_handles( event, current->process );
+diff --git a/server/device.c b/server/device.c
+index 7e9911e..5da4ef5 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -242,7 +242,8 @@ static const struct object_ops device_file_ops =
+     no_open_file,                     /* open_file */
+     device_file_get_kernel_obj_list,  /* get_kernel_obj_list */
+     device_file_close_handle,         /* close_handle */
+-    device_file_destroy               /* destroy */
++    device_file_destroy,              /* destroy */
++    get_fd_inproc_sync                /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops device_file_fd_ops =
+@@ -766,6 +767,8 @@ static void delete_file( struct device_file *file )
+ 
+         if (do_esync() && file->device->manager && list_empty( &file->device->manager->requests ))
+             esync_clear( file->device->manager->esync_fd );
++        if (do_ntsync() && file->device->manager && list_empty( &file->device->manager->requests ))
++            set_inproc_event( &file->device->manager->obj.inproc_sync, 0 );
+ 
+         list_remove( &irp->mgr_entry );
+         set_irp_result( irp, STATUS_FILE_DELETED, NULL, 0, 0 );
+@@ -871,6 +874,7 @@ static struct device_manager *create_device_manager(void)
+         if (do_fsync())
+             manager->fsync_idx = fsync_alloc_shm( 0, 0 );
+ 
++        init_inproc_event( &manager->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+         if (do_esync())
+             manager->esync_fd = esync_create_fd( 0, 0 );
+     }
+@@ -1068,6 +1072,8 @@ DECL_HANDLER(get_next_device_request)
+ 
+                 if (do_esync() && list_empty( &manager->requests ))
+                     esync_clear( manager->esync_fd );
++                if (do_ntsync() && list_empty( &manager->requests ))
++                    set_inproc_event( &manager->obj.inproc_sync, 0 );
+             }
+             else close_handle( current->process, reply->next );
+         }
+diff --git a/server/esync.c b/server/esync.c
+index c07610e..5dc9e41 100644
+--- a/server/esync.c
++++ b/server/esync.c
+@@ -84,6 +84,7 @@ int do_esync(void)
+ #ifdef HAVE_SYS_EVENTFD_H
+     static int do_esync_cached = -1;
+ 
++    if (do_ntsync()) return 0;
+     if (do_esync_cached == -1)
+         do_esync_cached = getenv("WINEESYNC") && atoi(getenv("WINEESYNC")) && !do_fsync();
+ 
+diff --git a/server/event.c b/server/event.c
+index b93a996..e9cc66f 100644
+--- a/server/event.c
++++ b/server/event.c
+@@ -161,6 +161,7 @@ struct event *create_event( struct object *root, const struct unicode_str *name,
+             list_init( &event->kernel_object );
+             event->manual_reset = manual_reset;
+             event->signaled     = initial_state;
++            init_inproc_event( &event->obj.inproc_sync, INPROC_SYNC_EVENT, manual_reset, initial_state );
+             event->fsync_idx = 0;
+ 
+             if (do_fsync())
+@@ -236,6 +237,8 @@ void reset_event( struct event *event )
+ 
+     if (do_esync())
+         esync_clear( event->esync_fd );
++    if (do_ntsync())
++        set_inproc_event( &event->obj.inproc_sync, 0 );
+ }
+ 
+ static void event_dump( struct object *obj, int verbose )
+diff --git a/server/fd.c b/server/fd.c
+index 8567691..83327f2 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1420,6 +1420,7 @@ static struct file_lock *add_lock( struct fd *fd, int shared, file_pos_t start,
+     lock->end     = end;
+     lock->fd      = fd;
+     lock->process = current->process;
++    init_inproc_event( &lock->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+ 
+     /* now try to set a Unix lock */
+     if (!set_unix_lock( lock->fd, lock->start, lock->end, lock->shared ? F_RDLCK : F_WRLCK ))
+@@ -2239,6 +2240,8 @@ void set_fd_signaled( struct fd *fd, int signaled )
+ {
+     if (fd->comp_flags & FILE_SKIP_SET_EVENT_ON_HANDLE) return;
+     fd->signaled = signaled;
++    if (do_ntsync() && fd->obj.inproc_sync.fd >= 0)
++        set_inproc_event( &fd->obj.inproc_sync, signaled );
+     if (signaled) wake_up( fd->user, 0 );
+ 
+     if (do_fsync() && !signaled)
+@@ -2271,6 +2274,19 @@ int default_fd_signaled( struct object *obj, struct wait_queue_entry *entry )
+     return ret;
+ }
+ 
++int get_fd_inproc_sync( struct object *obj )
++{
++    struct fd *fd = get_obj_fd( obj );
++    int ret;
++
++    if (!fd) return -1;
++    if (fd->obj.inproc_sync.type == INPROC_SYNC_UNKNOWN)
++        init_inproc_event( &fd->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, fd->signaled );
++    ret = get_inproc_sync_fd( &fd->obj.inproc_sync );
++    release_object( fd );
++    return ret;
++}
++
+ int default_fd_get_esync_fd( struct object *obj, enum esync_type *type )
+ {
+     struct fd *fd = get_obj_fd( obj );
+diff --git a/server/file.c b/server/file.c
+index 3d9bb46..077ba82 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -138,7 +138,8 @@ static const struct object_ops file_ops =
+     file_open_file,               /* open_file */
+     file_get_kernel_obj_list,     /* get_kernel_obj_list */
+     no_close_handle,              /* close_handle */
+-    file_destroy                  /* destroy */
++    file_destroy,                 /* destroy */
++    get_fd_inproc_sync            /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops file_fd_ops =
+diff --git a/server/file.h b/server/file.h
+index 8f0957e..59d4f74 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -110,6 +110,7 @@ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(fre
+ extern void get_nt_name( struct fd *fd, struct unicode_str *name );
+ 
+ extern int default_fd_signaled( struct object *obj, struct wait_queue_entry *entry );
++extern int get_fd_inproc_sync( struct object *obj );
+ extern int default_fd_get_esync_fd( struct object *obj, enum esync_type *type );
+ extern unsigned int default_fd_get_fsync_idx( struct object *obj, enum fsync_type *type );
+ extern int default_fd_get_poll_events( struct fd *fd );
+diff --git a/server/fsync.c b/server/fsync.c
+index 8368e28..c1d507b 100644
+--- a/server/fsync.c
++++ b/server/fsync.c
+@@ -82,6 +82,7 @@ int do_fsync(void)
+ #if defined(__linux__) && !defined(__ANDROID__)
+     static int do_fsync_cached = -1;
+ 
++    if (do_ntsync()) return 0;
+     if (do_fsync_cached == -1)
+     {
+         syscall( __NR_futex_waitv, 0, 0, 0, 0, 0);
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+new file mode 100644
+index 0000000..35779fb
+--- /dev/null
++++ b/server/inproc_sync.c
+@@ -0,0 +1,191 @@
++/*
++ * In-process synchronization primitives
++ *
++ * Copyright (C) 2021-2022 Elizabeth Figura for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "winternl.h"
++
++#include "file.h"
++#include "handle.h"
++#include "request.h"
++#include "thread.h"
++#ifdef __linux__
++# include <sys/ioctl.h>
++# include "wine/ntsync.h"
++#endif
++
++int ntsync_device = -1;
++
++void ntsync_init(void)
++{
++#ifdef __linux__
++    const char *disable = getenv( "PROTON_NO_NTSYNC" );
++    struct ntsync_event_args event = { .manual = 1, .signaled = 1 };
++    struct ntsync_wait_args wait = { .count = 1, .owner = 1 };
++    int fd, probe, ret;
++
++    if (disable && atoi( disable )) return;
++    if ((fd = open( "/dev/ntsync", O_RDONLY | O_CLOEXEC )) < 0) return;
++
++    /* Some Android kernels expose a partial ABI or restrict ioctls. */
++    if ((probe = ioctl( fd, NTSYNC_IOC_CREATE_EVENT, &event )) >= 0)
++    {
++        wait.objs = (uintptr_t)&probe;
++        do ret = ioctl( fd, NTSYNC_IOC_WAIT_ANY, &wait );
++        while (ret < 0 && errno == EINTR);
++        close( probe );
++        if (!ret)
++        {
++            ntsync_device = fd;
++            fprintf( stderr, "ntsync: up and running.\n" );
++            return;
++        }
++    }
++    close( fd );
++#endif
++}
++
++int create_inproc_mutex( struct inproc_sync *sync, thread_id_t owner )
++{
++#ifdef __linux__
++    struct ntsync_mutex_args args = { .owner = owner, .count = !!owner };
++
++    if ((sync->fd = ioctl( ntsync_device, NTSYNC_IOC_CREATE_MUTEX, &args )) < 0)
++    {
++        file_set_error();
++        return 0;
++    }
++    sync->type = INPROC_SYNC_MUTEX;
++    return 1;
++#else
++    return 0;
++#endif
++}
++
++int create_inproc_semaphore( struct inproc_sync *sync, unsigned int initial, unsigned int max )
++{
++#ifdef __linux__
++    struct ntsync_sem_args args = { .count = initial, .max = max };
++
++    if ((sync->fd = ioctl( ntsync_device, NTSYNC_IOC_CREATE_SEM, &args )) < 0)
++    {
++        file_set_error();
++        return 0;
++    }
++    sync->type = INPROC_SYNC_SEMAPHORE;
++    return 1;
++#else
++    return 0;
++#endif
++}
++
++void abandon_inproc_mutex( struct inproc_sync *sync, thread_id_t owner )
++{
++#ifdef __linux__
++    if (ioctl( sync->fd, NTSYNC_IOC_MUTEX_KILL, &owner ) < 0 && errno != EPERM)
++        perror( "ntsync: abandon mutex" );
++#endif
++}
++
++void set_inproc_event( struct inproc_sync *sync, int state )
++{
++#ifdef __linux__
++    unsigned int prev;
++
++    if (sync->type == INPROC_SYNC_MUTEX || sync->type == INPROC_SYNC_SEMAPHORE) return;
++    if (sync->fd < 0) sync->signaled = !!state;
++    else if (ioctl( sync->fd, state ? NTSYNC_IOC_EVENT_SET : NTSYNC_IOC_EVENT_RESET, &prev ) < 0)
++        perror( "ntsync: update event" );
++#endif
++}
++
++int inproc_event_signaled( struct inproc_sync *sync )
++{
++#ifdef __linux__
++    struct ntsync_event_args args;
++
++    if (sync->fd >= 0)
++    {
++        if (!ioctl( sync->fd, NTSYNC_IOC_EVENT_READ, &args )) return args.signaled;
++        file_set_error();
++    }
++#endif
++    return sync->signaled;
++}
++
++int get_inproc_sync_fd( struct inproc_sync *sync )
++{
++#ifdef __linux__
++    if (sync->fd < 0)
++    {
++        struct ntsync_event_args args = { .manual = sync->manual, .signaled = sync->signaled };
++        if ((sync->fd = ioctl( ntsync_device, NTSYNC_IOC_CREATE_EVENT, &args )) < 0)
++            file_set_error();
++    }
++#endif
++    return sync->fd;
++}
++
++DECL_HANDLER(get_inproc_sync_fd)
++{
++    struct object *obj;
++    int fd = -1;
++
++    if (!do_ntsync())
++    {
++        set_error( STATUS_NOT_IMPLEMENTED );
++        return;
++    }
++    if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
++
++    reply->access = get_handle_access( current->process, req->handle );
++    reply->type = obj->inproc_sync.type;
++    if (obj->ops->get_inproc_sync_fd)
++    {
++        /* Console aliases and file handles can change their wait target. */
++        reply->type = INPROC_SYNC_DELEGATED;
++        fd = obj->ops->get_inproc_sync_fd( obj );
++    }
++    else if (reply->type != INPROC_SYNC_UNKNOWN)
++        fd = get_inproc_sync_fd( &obj->inproc_sync );
++    else if (!obj->ops->signaled) set_error( STATUS_OBJECT_TYPE_MISMATCH );
++    else set_error( STATUS_NOT_IMPLEMENTED );
++
++    if (fd >= 0) send_client_fd( current->process, fd, req->handle );
++    else if (!get_error()) set_error( STATUS_INVALID_HANDLE );
++    release_object( obj );
++}
++
++DECL_HANDLER(get_inproc_alert_fd)
++{
++    int fd;
++
++    if (!do_ntsync()) set_error( STATUS_NOT_IMPLEMENTED );
++    else if ((fd = get_inproc_sync_fd( &current->alert_sync )) >= 0)
++        send_client_fd( current->process, fd, current->id );
++}
+diff --git a/server/mailslot.c b/server/mailslot.c
+index 41fb020..e0833ff 100644
+--- a/server/mailslot.c
++++ b/server/mailslot.c
+@@ -89,7 +89,8 @@ static const struct object_ops mailslot_ops =
+     mailslot_open_file,        /* open_file */
+     no_kernel_obj_list,        /* get_kernel_obj_list */
+     no_close_handle,           /* close_handle */
+-    mailslot_destroy           /* destroy */
++    mailslot_destroy,          /* destroy */
++    get_fd_inproc_sync         /* get_inproc_sync_fd */
+ };
+ 
+ static enum server_fd_type mailslot_get_fd_type( struct fd *fd );
+@@ -247,7 +248,8 @@ static const struct object_ops mailslot_device_file_ops =
+     no_open_file,                           /* open_file */
+     no_kernel_obj_list,                     /* get_kernel_obj_list */
+     no_close_handle,                        /* close_handle */
+-    mailslot_device_file_destroy            /* destroy */
++    mailslot_device_file_destroy,           /* destroy */
++    get_fd_inproc_sync                      /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops mailslot_device_fd_ops =
+diff --git a/server/main.c b/server/main.c
+index d0a0a48..e213bb1 100644
+--- a/server/main.c
++++ b/server/main.c
+@@ -232,13 +232,14 @@ int main( int argc, char *argv[] )
+     sock_init();
+     open_master_socket();
+ 
++    ntsync_init();
+     if (do_fsync())
+         fsync_init();
+ 
+     if (do_esync())
+         esync_init();
+ 
+-    if (!do_fsync() && !do_esync())
++    if (!do_ntsync() && !do_fsync() && !do_esync())
+         fprintf( stderr, "wineserver: using server-side synchronization.\n" );
+ 
+     if (debug_level) fprintf( stderr, "wineserver: starting (pid=%ld)\n", (long) getpid() );
+diff --git a/server/mutex.c b/server/mutex.c
+index 2503d12..18f94d9 100644
+--- a/server/mutex.c
++++ b/server/mutex.c
+@@ -115,6 +115,8 @@ static void do_release( struct mutex *mutex )
+     wake_up( &mutex->obj, 0 );
+ }
+ 
++static struct list inproc_mutexes = LIST_INIT( inproc_mutexes );
++
+ static struct mutex *create_mutex( struct object *root, const struct unicode_str *name,
+                                    unsigned int attr, int owned, const struct security_descriptor *sd )
+ {
+@@ -128,7 +130,16 @@ static struct mutex *create_mutex( struct object *root, const struct unicode_str
+             mutex->count = 0;
+             mutex->owner = NULL;
+             mutex->abandoned = 0;
+-            if (owned) do_grab( mutex, current );
++            if (do_ntsync())
++            {
++                if (!create_inproc_mutex( &mutex->obj.inproc_sync, owned ? current->id : 0 ))
++                {
++                    release_object( mutex );
++                    return NULL;
++                }
++                list_add_tail( &inproc_mutexes, &mutex->entry );
++            }
++            else if (owned) do_grab( mutex, current );
+         }
+     }
+     return mutex;
+@@ -138,6 +149,14 @@ void abandon_mutexes( struct thread *thread )
+ {
+     struct list *ptr;
+ 
++    if (do_ntsync())
++    {
++        struct mutex *mutex;
++        LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct mutex, entry )
++            abandon_inproc_mutex( &mutex->obj.inproc_sync, thread->id );
++        return;
++    }
++
+     while ((ptr = list_head( &thread->mutex_list )) != NULL)
+     {
+         struct mutex *mutex = LIST_ENTRY( ptr, struct mutex, entry );
+@@ -196,6 +215,11 @@ static void mutex_destroy( struct object *obj )
+     struct mutex *mutex = (struct mutex *)obj;
+     assert( obj->ops == &mutex_ops );
+ 
++    if (obj->inproc_sync.type == INPROC_SYNC_MUTEX)
++    {
++        list_remove( &mutex->entry );
++        return;
++    }
+     if (!mutex->count) return;
+     mutex->count = 0;
+     do_release( mutex );
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index 2529974..1fcac3b 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -187,7 +187,8 @@ static const struct object_ops pipe_server_ops =
+     pipe_server_open_file,        /* open_file */
+     no_kernel_obj_list,           /* get_kernel_obj_list */
+     async_close_obj_handle,       /* close_handle */
+-    pipe_server_destroy           /* destroy */
++    pipe_server_destroy,          /* destroy */
++    get_fd_inproc_sync            /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops pipe_server_fd_ops =
+@@ -233,7 +234,8 @@ static const struct object_ops pipe_client_ops =
+     no_open_file,                 /* open_file */
+     no_kernel_obj_list,           /* get_kernel_obj_list */
+     async_close_obj_handle,       /* close_handle */
+-    pipe_end_destroy              /* destroy */
++    pipe_end_destroy,             /* destroy */
++    get_fd_inproc_sync            /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops pipe_client_fd_ops =
+@@ -316,7 +318,8 @@ static const struct object_ops named_pipe_device_file_ops =
+     no_open_file,                            /* open_file */
+     no_kernel_obj_list,                      /* get_kernel_obj_list */
+     named_pipe_device_file_close_handle,     /* close_handle */
+-    named_pipe_device_file_destroy           /* destroy */
++    named_pipe_device_file_destroy,          /* destroy */
++    get_fd_inproc_sync                       /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops named_pipe_device_fd_ops =
+diff --git a/server/object.c b/server/object.c
+index 29f1ea9..6f73e87 100644
+--- a/server/object.c
++++ b/server/object.c
+@@ -203,6 +203,7 @@ void *alloc_object( const struct object_ops *ops )
+         obj->handle_count = 0;
+         obj->is_permanent = 0;
+         obj->ops          = ops;
++        obj->inproc_sync = (struct inproc_sync){ .fd = -1 };
+         obj->name         = NULL;
+         obj->sd           = NULL;
+         list_init( &obj->wait_queue );
+@@ -449,6 +450,7 @@ void release_object( void *ptr )
+         free_kernel_objects( obj );
+         unlink_named_object( obj );
+         obj->ops->destroy( obj );
++        if (obj->inproc_sync.fd >= 0) close( obj->inproc_sync.fd );
+         free_object( obj );
+     }
+ }
+diff --git a/server/object.h b/server/object.h
+index 8ecadfa..89a7a89 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -111,8 +111,38 @@ struct object_ops
+     int (*close_handle)(struct object *,struct process *,obj_handle_t);
+     /* destroy on refcount == 0 */
+     void (*destroy)(struct object *);
++    /* optional delegate for objects whose wait state belongs to another object */
++    int (*get_inproc_sync_fd)(struct object *);
+ };
+ 
++/* Internal events acquire a kernel descriptor only on the first client wait. */
++struct inproc_sync
++{
++    int fd;
++    unsigned int type : 8;
++    unsigned int manual : 1;
++    unsigned int signaled : 1;
++};
++
++extern int ntsync_device;
++static inline int do_ntsync(void) { return ntsync_device >= 0; }
++extern void ntsync_init(void);
++extern int create_inproc_mutex( struct inproc_sync *sync, thread_id_t owner );
++extern int create_inproc_semaphore( struct inproc_sync *sync, unsigned int initial, unsigned int max );
++extern void abandon_inproc_mutex( struct inproc_sync *sync, thread_id_t owner );
++extern void set_inproc_event( struct inproc_sync *sync, int state );
++extern int inproc_event_signaled( struct inproc_sync *sync );
++extern int get_inproc_sync_fd( struct inproc_sync *sync );
++
++static inline void init_inproc_event( struct inproc_sync *sync, enum inproc_sync_type type,
++                                      int manual, int state )
++{
++    sync->fd = -1;
++    sync->type = type;
++    sync->manual = !!manual;
++    sync->signaled = !!state;
++}
++
+ struct object
+ {
+     unsigned int              refcount;    /* reference count */
+@@ -122,6 +152,7 @@ struct object
+     struct object_name       *name;
+     struct security_descriptor *sd;
+     unsigned int              is_permanent:1;
++    struct inproc_sync        inproc_sync;
+ #ifdef DEBUG_OBJECTS
+     struct list               obj_list;
+ #endif
+diff --git a/server/process.c b/server/process.c
+index f6795c8..0caa9ef 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -261,6 +261,7 @@ static struct job *create_job_object( struct object *root, const struct unicode_
+             job->limit_flags = 0;
+             job->terminating = 0;
+             job->signaled = 0;
++            init_inproc_event( &job->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+             job->completion_port = NULL;
+             job->completion_key = 0;
+             job->parent = NULL;
+@@ -695,6 +696,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->rawinput_mouse  = NULL;
+     process->rawinput_kbd    = NULL;
+     memset( &process->image_info, 0, sizeof(process->image_info) );
++    init_inproc_event( &process->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     process->esync_fd        = -1;
+     process->fsync_idx       = 0;
+     process->cpu_override.cpu_count = 0;
+@@ -1241,6 +1243,7 @@ DECL_HANDLER(new_process)
+         return;
+     }
+     info->process  = NULL;
++    init_inproc_event( &info->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     info->data     = NULL;
+ 
+     info_ptr = get_req_data_after_objattr( objattr, &info->data_size );
+diff --git a/server/protocol.def b/server/protocol.def
+index fb17f75..2d3279a 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1053,6 +1053,7 @@ typedef volatile struct input_shared_memory input_shm_t;
+     timeout_t    server_start; /* server start time */
+     unsigned int session_id;   /* process session id */
+     data_size_t  info_size;    /* total size of startup info */
++    int          ntsync;       /* kernel device fd follows on the server socket */
+     VARARG(machines,ushorts);  /* array of supported machines */
+ @END
+ 
+@@ -4090,6 +4091,32 @@ typedef union
+     obj_handle_t handle;       /* next thread handle */
+ @END
+ 
++enum inproc_sync_type
++{
++    INPROC_SYNC_UNKNOWN,
++    INPROC_SYNC_INTERNAL,
++    INPROC_SYNC_EVENT,
++    INPROC_SYNC_MUTEX,
++    INPROC_SYNC_SEMAPHORE,
++    INPROC_SYNC_QUEUE,
++    INPROC_SYNC_DELEGATED,
++};
++
++/* Request the synchronization descriptor associated with a handle. */
++@REQ(get_inproc_sync_fd)
++    obj_handle_t handle;
++@REPLY
++    int          type;
++    unsigned int access;
++@END
++
++@REQ(get_inproc_alert_fd)
++@END
++
++@REQ(inproc_msgwait)
++    int          in_msgwait;
++@END
++
+ enum esync_type
+ {
+     ESYNC_SEMAPHORE = 1,
+diff --git a/server/queue.c b/server/queue.c
+index b480dd6..336dfda 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -140,6 +140,7 @@ struct msg_queue
+     int                    keystate_lock;   /* owns an input keystate lock */
+     const queue_shm_t     *shared;          /* thread queue shared memory ptr */
+     int                    esync_fd;        /* esync file descriptor (signalled on message) */
++    int                    inproc_msgwait;
+     int                    esync_in_msgwait; /* our thread is currently waiting on us */
+     unsigned int           fsync_idx;
+     int                    fsync_in_msgwait; /* our thread is currently waiting on us */
+@@ -348,7 +349,9 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
+         queue->last_get_msg    = current_time;
+         queue->keystate_lock   = 0;
+         queue->shared          = thread->queue_shared;
++        init_inproc_event( &queue->obj.inproc_sync, INPROC_SYNC_QUEUE, 1, 0 );
+         queue->esync_fd        = -1;
++        queue->inproc_msgwait = 0;
+         queue->esync_in_msgwait = 0;
+         queue->fsync_idx       = 0;
+         queue->fsync_in_msgwait = 0;
+@@ -734,6 +737,8 @@ static inline void clear_queue_bits( struct msg_queue *queue, unsigned int bits
+ 
+     if (do_esync() && !is_signaled( queue ))
+         esync_clear( queue->esync_fd );
++    if (do_ntsync() && !is_signaled( queue ))
++        set_inproc_event( &queue->obj.inproc_sync, 0 );
+ 
+     SHARED_WRITE_BEGIN( queue, queue_shm_t )
+     {
+@@ -1262,6 +1267,8 @@ static int is_queue_hung( struct msg_queue *queue )
+             return 0;  /* thread is waiting on queue -> not hung */
+     }
+ 
++    if (queue->inproc_msgwait) return 0;
++
+     if (do_fsync() && queue->fsync_in_msgwait)
+         return 0;   /* thread is waiting on queue in absentia -> not hung */
+ 
+@@ -2980,6 +2987,8 @@ DECL_HANDLER(set_queue_mask)
+ 
+         if (do_esync() && !is_signaled( queue ))
+             esync_clear( queue->esync_fd );
++        if (do_ntsync() && !is_signaled( queue ))
++            set_inproc_event( &queue->obj.inproc_sync, 0 );
+     }
+ }
+ 
+@@ -2999,6 +3008,8 @@ DECL_HANDLER(get_queue_status)
+ 
+         if (do_esync() && !is_signaled( queue ))
+             esync_clear( queue->esync_fd );
++        if (do_ntsync() && !is_signaled( queue ))
++            set_inproc_event( &queue->obj.inproc_sync, 0 );
+ 
+         SHARED_WRITE_BEGIN( queue, queue_shm_t )
+         {
+@@ -3265,6 +3276,8 @@ DECL_HANDLER(get_message)
+ 
+     if (do_esync() && !is_signaled( queue ))
+         esync_clear( queue->esync_fd );
++    if (do_ntsync() && !is_signaled( queue ))
++        set_inproc_event( &queue->obj.inproc_sync, 0 );
+ 
+ }
+ 
+@@ -4025,6 +4038,17 @@ DECL_HANDLER(update_rawinput_devices)
+     process->rawinput_kbd = find_rawinput_device( process, 1, 6 );
+ }
+ 
++DECL_HANDLER(inproc_msgwait)
++{
++    struct msg_queue *queue = get_current_queue();
++
++    if (!queue) return;
++    queue->inproc_msgwait = req->in_msgwait;
++    if (current->process->idle_event && !(queue->wake_mask & QS_SMRESULT))
++        set_event( current->process->idle_event );
++    if (queue->fd) set_fd_events( queue->fd, req->in_msgwait ? POLLIN : 0 );
++}
++
+ DECL_HANDLER(esync_msgwait)
+ {
+     struct msg_queue *queue = get_current_queue();
+diff --git a/server/request.h b/server/request.h
+index dc96412..bfec7d1 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -409,6 +409,9 @@ DECL_HANDLER(terminate_job);
+ DECL_HANDLER(suspend_process);
+ DECL_HANDLER(resume_process);
+ DECL_HANDLER(get_next_thread);
++DECL_HANDLER(get_inproc_sync_fd);
++DECL_HANDLER(get_inproc_alert_fd);
++DECL_HANDLER(inproc_msgwait);
+ DECL_HANDLER(create_esync);
+ DECL_HANDLER(open_esync);
+ DECL_HANDLER(get_esync_fd);
+@@ -716,6 +719,9 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_suspend_process,
+     (req_handler)req_resume_process,
+     (req_handler)req_get_next_thread,
++    (req_handler)req_get_inproc_sync_fd,
++    (req_handler)req_get_inproc_alert_fd,
++    (req_handler)req_inproc_msgwait,
+     (req_handler)req_create_esync,
+     (req_handler)req_open_esync,
+     (req_handler)req_get_esync_fd,
+@@ -827,7 +833,8 @@ C_ASSERT( FIELD_OFFSET(struct init_first_thread_reply, tid) == 12 );
+ C_ASSERT( FIELD_OFFSET(struct init_first_thread_reply, server_start) == 16 );
+ C_ASSERT( FIELD_OFFSET(struct init_first_thread_reply, session_id) == 24 );
+ C_ASSERT( FIELD_OFFSET(struct init_first_thread_reply, info_size) == 28 );
+-C_ASSERT( sizeof(struct init_first_thread_reply) == 32 );
++C_ASSERT( FIELD_OFFSET(struct init_first_thread_reply, ntsync) == 32 );
++C_ASSERT( sizeof(struct init_first_thread_reply) == 40 );
+ C_ASSERT( FIELD_OFFSET(struct init_thread_request, unix_tid) == 12 );
+ C_ASSERT( FIELD_OFFSET(struct init_thread_request, reply_fd) == 16 );
+ C_ASSERT( FIELD_OFFSET(struct init_thread_request, wait_fd) == 20 );
+@@ -2407,6 +2414,14 @@ C_ASSERT( FIELD_OFFSET(struct get_next_thread_request, flags) == 28 );
+ C_ASSERT( sizeof(struct get_next_thread_request) == 32 );
+ C_ASSERT( FIELD_OFFSET(struct get_next_thread_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct get_next_thread_reply) == 16 );
++C_ASSERT( FIELD_OFFSET(struct get_inproc_sync_fd_request, handle) == 12 );
++C_ASSERT( sizeof(struct get_inproc_sync_fd_request) == 16 );
++C_ASSERT( FIELD_OFFSET(struct get_inproc_sync_fd_reply, type) == 8 );
++C_ASSERT( FIELD_OFFSET(struct get_inproc_sync_fd_reply, access) == 12 );
++C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 16 );
++C_ASSERT( sizeof(struct get_inproc_alert_fd_request) == 16 );
++C_ASSERT( FIELD_OFFSET(struct inproc_msgwait_request, in_msgwait) == 12 );
++C_ASSERT( sizeof(struct inproc_msgwait_request) == 16 );
+ C_ASSERT( FIELD_OFFSET(struct create_esync_request, access) == 12 );
+ C_ASSERT( FIELD_OFFSET(struct create_esync_request, initval) == 16 );
+ C_ASSERT( FIELD_OFFSET(struct create_esync_request, type) == 20 );
+diff --git a/server/semaphore.c b/server/semaphore.c
+index d354892..e4d2860 100644
+--- a/server/semaphore.c
++++ b/server/semaphore.c
+@@ -107,6 +107,11 @@ static struct semaphore *create_semaphore( struct object *root, const struct uni
+             /* initialize it if it didn't already exist */
+             sem->count = initial;
+             sem->max   = max;
++            if (do_ntsync() && !create_inproc_semaphore( &sem->obj.inproc_sync, initial, max ))
++            {
++                release_object( sem );
++                return NULL;
++            }
+         }
+     }
+     return sem;
+diff --git a/server/serial.c b/server/serial.c
+index 2d9b2cd..77fe68d 100644
+--- a/server/serial.c
++++ b/server/serial.c
+@@ -106,7 +106,8 @@ static const struct object_ops serial_ops =
+     no_open_file,                 /* open_file */
+     no_kernel_obj_list,           /* get_kernel_obj_list */
+     no_close_handle,              /* close_handle */
+-    serial_destroy                /* destroy */
++    serial_destroy,               /* destroy */
++    get_fd_inproc_sync            /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops serial_fd_ops =
+diff --git a/server/sock.c b/server/sock.c
+index beb6b29..c23b702 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -486,7 +486,8 @@ static const struct object_ops sock_ops =
+     no_open_file,                 /* open_file */
+     no_kernel_obj_list,           /* get_kernel_obj_list */
+     sock_close_handle,            /* close_handle */
+-    sock_destroy                  /* destroy */
++    sock_destroy,                 /* destroy */
++    get_fd_inproc_sync            /* get_inproc_sync_fd */
+ };
+ 
+ static const struct fd_ops sock_fd_ops =
+diff --git a/server/thread.c b/server/thread.c
+index 71c00fb..843b73e 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -268,6 +268,8 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->context         = NULL;
+     thread->teb             = 0;
+     thread->entry_point     = 0;
++    init_inproc_event( &thread->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
++    init_inproc_event( &thread->alert_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     thread->esync_fd        = -1;
+     thread->esync_apc_fd    = -1;
+     thread->fsync_idx       = 0;
+@@ -339,6 +341,7 @@ static struct context *create_thread_context( struct thread *thread )
+     struct context *context;
+     if (!(context = alloc_object( &context_ops ))) return NULL;
+     context->status = STATUS_PENDING;
++    init_inproc_event( &context->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+     memset( &context->regs, 0, sizeof(context->regs) );
+     context->regs[CTX_NATIVE].machine = native_machine;
+     return context;
+@@ -582,8 +585,9 @@ static void destroy_thread( struct object *obj )
+     if (thread->id) free_ptid( thread->id );
+     if (thread->token) release_object( thread->token );
+ 
+-    if (do_esync())
+-        close( thread->esync_fd );
++    if (thread->alert_sync.fd >= 0) close( thread->alert_sync.fd );
++    if (thread->esync_fd != -1) close( thread->esync_fd );
++    if (thread->esync_apc_fd != -1) close( thread->esync_apc_fd );
+     if (thread->fsync_idx)
+     {
+         fsync_free_shm_idx( thread->fsync_idx );
+@@ -670,6 +674,7 @@ static struct thread_apc *create_apc( struct object *owner, const apc_call_t *ca
+         apc->caller      = NULL;
+         apc->owner       = owner;
+         apc->executed    = 0;
++        init_inproc_event( &apc->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+         apc->result.type = APC_NONE;
+         if (owner) grab_object( owner );
+     }
+@@ -1295,6 +1300,9 @@ void wake_up( struct object *obj, int max )
+     struct list *ptr;
+     int ret;
+ 
++    if (do_ntsync() && obj->inproc_sync.type != INPROC_SYNC_UNKNOWN)
++        set_inproc_event( &obj->inproc_sync, 1 );
++
+     if (do_fsync())
+         fsync_wake_up( obj );
+ 
+@@ -1388,6 +1396,9 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
+     {
+         wake_thread( thread );
+ 
++        if (do_ntsync() && queue == &thread->user_apc && !list_empty( queue ))
++            set_inproc_event( &thread->alert_sync, 1 );
++
+         if (do_fsync() && queue == &thread->user_apc)
+             fsync_wake_futex( thread->fsync_apc_idx );
+ 
+@@ -1422,6 +1433,8 @@ void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_ty
+     {
+         if (apc->owner != owner) continue;
+         list_remove( &apc->entry );
++        if (do_ntsync() && queue == &thread->user_apc && list_empty( queue ))
++            set_inproc_event( &thread->alert_sync, 0 );
+         apc->executed = 1;
+         wake_up( &apc->obj, 0 );
+         release_object( apc );
+@@ -1441,6 +1454,9 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system
+         list_remove( ptr );
+     }
+ 
++    if (do_ntsync() && !system && list_empty( &thread->user_apc ))
++        set_inproc_event( &thread->alert_sync, 0 );
++
+     if (do_fsync() && list_empty( &thread->system_apc ) && list_empty( &thread->user_apc ))
+         fsync_clear_futex( thread->fsync_apc_idx );
+ 
+@@ -1687,6 +1703,8 @@ DECL_HANDLER(init_first_thread)
+     reply->session_id   = process->session_id;
+     reply->info_size    = get_process_startup_info_size( process );
+     reply->server_start = server_start_time;
++    if ((reply->ntsync = ntsync_device >= 0))
++        send_client_fd( process, ntsync_device, current->id );
+     set_reply_data( supported_machines,
+                     min( supported_machines_count * sizeof(unsigned short), get_reply_max_size() ));
+ }
+diff --git a/server/thread.h b/server/thread.h
+index 1c7a9c2..166d8b0 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -56,6 +56,7 @@ struct thread
+     thread_id_t            id;            /* thread id */
+     struct list            mutex_list;    /* list of currently owned mutexes */
+     int                    esync_fd;      /* esync file descriptor (signalled on exit) */
++    struct inproc_sync     alert_sync;
+     int                    esync_apc_fd;  /* esync apc fd (signalled when APCs are present) */
+     unsigned int           fsync_idx;
+     unsigned int           fsync_apc_idx;
+diff --git a/server/timer.c b/server/timer.c
+index 884ace9..cc817c3 100644
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -118,6 +118,7 @@ static struct timer *create_timer( struct object *root, const struct unicode_str
+             timer->period   = 0;
+             timer->timeout  = NULL;
+             timer->thread   = NULL;
++            init_inproc_event( &timer->obj.inproc_sync, INPROC_SYNC_INTERNAL, manual, 0 );
+             timer->esync_fd = -1;
+             timer->fsync_idx = 0;
+ 
+@@ -172,7 +173,7 @@ static void timer_callback( void *private )
+ /* cancel a running timer */
+ static int cancel_timer( struct timer *timer )
+ {
+-    int signaled = timer->signaled;
++    int signaled = do_ntsync() ? inproc_event_signaled( &timer->obj.inproc_sync ) : timer->signaled;
+ 
+     if (timer->timeout)
+     {
+@@ -204,6 +205,11 @@ static int set_timer( struct timer *timer, timeout_t expire, unsigned int period
+         if (do_esync())
+             esync_clear( timer->esync_fd );
+     }
++    if (do_ntsync())
++    {
++        timer->signaled = 0;
++        set_inproc_event( &timer->obj.inproc_sync, 0 );
++    }
+     timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
+     timer->period   = period;
+     timer->callback = callback;
+@@ -326,7 +332,7 @@ DECL_HANDLER(get_timer_info)
+                                                  TIMER_QUERY_STATE, &timer_ops )))
+     {
+         reply->when      = timer->when;
+-        reply->signaled  = timer->signaled;
++        reply->signaled  = do_ntsync() ? inproc_event_signaled( &timer->obj.inproc_sync ) : timer->signaled;
+         release_object( timer );
+     }
+ }
+diff --git a/server/trace.c b/server/trace.c
+index 504f7c9..cef1e9d 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -1633,6 +1633,7 @@ static void dump_init_first_thread_reply( const struct init_first_thread_reply *
+     dump_timeout( ", server_start=", &req->server_start );
+     fprintf( stderr, ", session_id=%08x", req->session_id );
+     fprintf( stderr, ", info_size=%u", req->info_size );
++    fprintf( stderr, ", ntsync=%d", req->ntsync );
+     dump_varargs_ushorts( ", machines=", cur_size );
+ }
+ 
+@@ -4837,6 +4838,26 @@ static void dump_get_next_thread_reply( const struct get_next_thread_reply *req
+     fprintf( stderr, " handle=%04x", req->handle );
+ }
+ 
++static void dump_get_inproc_sync_fd_request( const struct get_inproc_sync_fd_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_get_inproc_sync_fd_reply( const struct get_inproc_sync_fd_reply *req )
++{
++    fprintf( stderr, " type=%d", req->type );
++    fprintf( stderr, ", access=%08x", req->access );
++}
++
++static void dump_get_inproc_alert_fd_request( const struct get_inproc_alert_fd_request *req )
++{
++}
++
++static void dump_inproc_msgwait_request( const struct inproc_msgwait_request *req )
++{
++    fprintf( stderr, " in_msgwait=%d", req->in_msgwait );
++}
++
+ static void dump_create_esync_request( const struct create_esync_request *req )
+ {
+     fprintf( stderr, " access=%08x", req->access );
+@@ -5242,6 +5263,9 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] = {
+     (dump_func)dump_suspend_process_request,
+     (dump_func)dump_resume_process_request,
+     (dump_func)dump_get_next_thread_request,
++    (dump_func)dump_get_inproc_sync_fd_request,
++    (dump_func)dump_get_inproc_alert_fd_request,
++    (dump_func)dump_inproc_msgwait_request,
+     (dump_func)dump_create_esync_request,
+     (dump_func)dump_open_esync_request,
+     (dump_func)dump_get_esync_fd_request,
+@@ -5546,6 +5570,9 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] = {
+     NULL,
+     NULL,
+     (dump_func)dump_get_next_thread_reply,
++    (dump_func)dump_get_inproc_sync_fd_reply,
++    NULL,
++    NULL,
+     (dump_func)dump_create_esync_reply,
+     (dump_func)dump_open_esync_reply,
+     (dump_func)dump_get_esync_fd_reply,
+@@ -5850,6 +5877,9 @@ static const char * const req_names[REQ_NB_REQUESTS] = {
+     "suspend_process",
+     "resume_process",
+     "get_next_thread",
++    "get_inproc_sync_fd",
++    "get_inproc_alert_fd",
++    "inproc_msgwait",
+     "create_esync",
+     "open_esync",
+     "get_esync_fd",
+-- 
+2.56.1
+
