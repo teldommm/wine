@@ -4321,8 +4321,13 @@ void virtual_free_teb( TEB *teb )
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
+        /* Match the offset used in init_thread_stack(). MEM_RELEASE needs the allocation base. */
+        void *base = (char *)teb->ChpeV2CpuAreaInfo - page_size;
         size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
+        if (!NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE ))
+            teb->ChpeV2CpuAreaInfo = NULL;
+        else
+            WARN( "Failed to release ARM64EC emulator stack at %p.\n", base );
     }
 #endif
     if (thread_data->kernel_stack)

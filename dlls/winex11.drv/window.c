@@ -1046,6 +1046,8 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
  */
 static void set_initial_wm_hints( Display *display, Window window, HWND hwnd )
 {
+    unsigned long hwnd_data[2] = { (ULONG_PTR)hwnd & 0xffffffff, (ULONG64)(ULONG_PTR)hwnd >> 32 };
+    unsigned long pid_data;
     long i;
     DWORD pid = 0;
     Atom protocols[3];
@@ -1073,9 +1075,9 @@ static void set_initial_wm_hints( Display *display, Window window, HWND hwnd )
     XSetWMProperties(display, window, NULL, NULL, NULL, 0, NULL, NULL, NULL);
 
     NtUserGetWindowThread( hwnd, &pid );
-    
-    XChangeProperty(display, window, x11drv_atom(_NET_WM_PID),
-                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1);
+    pid_data = pid;
+    XChangeProperty( display, window, x11drv_atom(_NET_WM_PID),
+                     XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid_data, 1 );
 
     XChangeProperty( display, window, x11drv_atom(XdndAware),
                      XA_ATOM, 32, PropModeReplace, (unsigned char*)&dndVersion, 1 );
@@ -1086,7 +1088,7 @@ static void set_initial_wm_hints( Display *display, Window window, HWND hwnd )
                          XA_WINDOW, 32, PropModeReplace, (unsigned char *)&user_time_window, 1 );
 
     XChangeProperty( display, window, x11drv_atom(_NET_WM_HWND),
-                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&hwnd, 2 );
+                     XA_CARDINAL, 32, PropModeReplace, (unsigned char *)hwnd_data, 2 );
 }
 
 

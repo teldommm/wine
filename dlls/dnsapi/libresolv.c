@@ -65,6 +65,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(dnsapi);
 #define LIBANDROID_NAME "libandroid.so"
 
 #include <dlfcn.h>
+#include <pthread.h>
 enum ResNsendFlags : uint32_t {
 	ANDROID_RESOLV_NO_RETRY = 1 << 0,
     ANDROID_RESOLV_NO_CACHE_STORE = 1 << 1,
@@ -75,17 +76,28 @@ typedef uint64_t net_handle_t;
  
 #define NETWORK_UNSPECIFIED ((net_handle_t)0)
 
-static void *libandroid_handle;
+static pthread_once_t resolver_once = PTHREAD_ONCE_INIT;
 static int (*p_android_res_nquery)(net_handle_t network, const char *dname, int ns_class, int ns_type, uint32_t flags);
 static int (*p_android_res_nresult)(int fd, int *rcode, uint8_t *answer, size_t anslen);
 
-static void init_resolver( void ) {
-	if (!libandroid_handle)
-		libandroid_handle = dlopen(LIBANDROID_NAME, RTLD_GLOBAL | RTLD_NOW);
-    if (!p_android_res_nquery)
-    	p_android_res_nquery = dlsym(libandroid_handle, "android_res_nquery");
-    if (!p_android_res_nresult)
-    	p_android_res_nresult = dlsym(libandroid_handle, "android_res_nresult");
+static void init_resolver( void )
+{
+    void *handle = dlopen( LIBANDROID_NAME, RTLD_LOCAL | RTLD_NOW );
+
+    if (!handle)
+    {
+        WARN( "Failed to load %s: %s\n", LIBANDROID_NAME, dlerror() );
+        return;
+    }
+    p_android_res_nquery = dlsym( handle, "android_res_nquery" );
+    p_android_res_nresult = dlsym( handle, "android_res_nresult" );
+    if (!p_android_res_nquery || !p_android_res_nresult)
+    {
+        WARN( "Android DNS resolver functions unavailable\n" );
+        p_android_res_nquery = NULL;
+        p_android_res_nresult = NULL;
+        dlclose( handle );
+    }
 }
 
 static DNS_STATUS map_h_errno( int error )
@@ -441,30 +453,31 @@ static NTSTATUS resolv_query( void *args )
     const struct query_params *params = args;
     DNS_STATUS ret = ERROR_SUCCESS;
     int len;
-#ifdef __ANDROID__    
+#ifdef __ANDROID__
     uint32_t flags = 0;
-	int fd = 0;
-	int rcode = 0;
-#endif
-    init_resolver();
-#ifndef __ANDROID__
-    _res.options |= map_options( params->options );
-    if ((len = res_query( params->name, ns_c_in, params->type, params->buf, *params->len )) < 0)
-    	ret = map_h_errno( h_errno );
+    int fd, rcode = 0;
+
+    pthread_once( &resolver_once, init_resolver );
+    if (!p_android_res_nquery || !p_android_res_nresult) return DNS_ERROR_RCODE_NOT_IMPLEMENTED;
+
+    if (params->options & DNS_QUERY_BYPASS_CACHE)
+        flags = ANDROID_RESOLV_NO_CACHE_STORE | ANDROID_RESOLV_NO_CACHE_LOOKUP;
+
+    if ((fd = p_android_res_nquery( NETWORK_UNSPECIFIED, params->name, ns_c_in, params->type, flags )) < 0)
+        return DNS_ERROR_RCODE_REFUSED;
+
+    if ((len = p_android_res_nresult( fd, &rcode, params->buf, *params->len )) < 0)
+        ret = map_h_errno( rcode );
     else
         *params->len = len;
 #else
-	if (params->options & DNS_QUERY_BYPASS_CACHE)
-		flags = ANDROID_RESOLV_NO_CACHE_STORE | ANDROID_RESOLV_NO_CACHE_LOOKUP;
-
- 	if ((fd = p_android_res_nquery( NETWORK_UNSPECIFIED, params->name, ns_c_in, params->type, flags)) < 0) 
-    	return DNS_ERROR_RCODE_REFUSED;
-   
-    if ((len = p_android_res_nresult(fd, &rcode, params->buf, *params->len)) < 0) 
-    	ret = map_h_errno( rcode );
-	else
-	    *params->len = len;
-#endif	    
+    init_resolver();
+    _res.options |= map_options( params->options );
+    if ((len = res_query( params->name, ns_c_in, params->type, params->buf, *params->len )) < 0)
+        ret = map_h_errno( h_errno );
+    else
+        *params->len = len;
+#endif
     return ret;
 }
  

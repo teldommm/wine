@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -41,32 +42,101 @@
 
 int ntsync_device = -1;
 
+#ifdef __linux__
+static int do_probe_ioctl( int fd, unsigned long request, void *arg, const char *name )
+{
+    int ret;
+
+    do ret = ioctl( fd, request, arg );
+    while (ret < 0 && errno == EINTR);
+    if (ret < 0)
+    {
+        int error = errno;
+        fprintf( stderr, "ntsync: %s failed: %s (errno %d), falling back.\n", name, strerror( error ), error );
+    }
+    return ret;
+}
+#define probe_ioctl(fd,request,arg) do_probe_ioctl( fd, request, arg, #request )
+
+/* Probe only private objects, before publishing the device to any client.
+ * Both waits use an expired absolute deadline and must succeed immediately. */
+static int probe_ntsync( int fd )
+{
+    struct ntsync_event_args event = { .manual = 1 };
+    struct ntsync_mutex_args mutex = { .owner = 1, .count = 1 };
+    struct ntsync_sem_args sem = { .max = 1 };
+    int objs[3] = { -1, -1, -1 };
+    struct ntsync_wait_args wait = { .objs = (uintptr_t)objs, .count = 1, .owner = 1, .index = ~0u };
+    unsigned int prev, release = 1, owner = 1;
+    int success = 0;
+    unsigned int i;
+
+    if ((objs[0] = probe_ioctl( fd, NTSYNC_IOC_CREATE_EVENT, &event )) < 0) goto done;
+    if ((objs[1] = probe_ioctl( fd, NTSYNC_IOC_CREATE_MUTEX, &mutex )) < 0) goto done;
+    if ((objs[2] = probe_ioctl( fd, NTSYNC_IOC_CREATE_SEM, &sem )) < 0) goto done;
+
+    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_SET, &prev ) < 0) goto done;
+    if (probe_ioctl( fd, NTSYNC_IOC_WAIT_ANY, &wait ) < 0) goto done;
+    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_READ, &event ) < 0) goto done;
+    if (wait.index || !event.manual || !event.signaled)
+    {
+        fprintf( stderr, "ntsync: invalid WAIT_ANY result (index %u, manual %u, signaled %u), falling back.\n",
+                 wait.index, event.manual, event.signaled );
+        goto done;
+    }
+
+    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_UNLOCK, &mutex ) < 0) goto done;
+    if (probe_ioctl( objs[2], NTSYNC_IOC_SEM_RELEASE, &release ) < 0) goto done;
+    mutex.owner = mutex.count = 0;
+    sem.count = 1;
+    wait.count = ARRAY_SIZE(objs);
+    if (probe_ioctl( fd, NTSYNC_IOC_WAIT_ALL, &wait ) < 0) goto done;
+    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_READ, &mutex ) < 0) goto done;
+    if (probe_ioctl( objs[2], NTSYNC_IOC_SEM_READ, &sem ) < 0) goto done;
+    if (mutex.owner != owner || mutex.count != 1 || sem.count || sem.max != 1)
+    {
+        fprintf( stderr, "ntsync: invalid WAIT_ALL result (owner %u, count %u, semaphore %u/%u), falling back.\n",
+                 mutex.owner, mutex.count, sem.count, sem.max );
+        goto done;
+    }
+
+    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_KILL, &owner ) < 0) goto done;
+    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_RESET, &prev ) < 0) goto done;
+    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) goto done;
+    success = 1;
+
+done:
+    for (i = 0; i < ARRAY_SIZE(objs); ++i)
+        if (objs[i] >= 0) close( objs[i] );
+    return success;
+}
+#undef probe_ioctl
+#endif
+
 void ntsync_init(void)
 {
 #ifdef __linux__
     const char *disable = getenv( "PROTON_NO_NTSYNC" );
-    struct ntsync_event_args event = { .manual = 1, .signaled = 1 };
-    struct ntsync_wait_args wait = { .count = 1, .owner = 1 };
-    int fd, probe, ret;
+    int fd;
 
-    if (disable && atoi( disable )) return;
-    if ((fd = open( "/dev/ntsync", O_RDONLY | O_CLOEXEC )) < 0) return;
-
-    /* Some Android kernels expose a partial ABI or restrict ioctls. */
-    if ((probe = ioctl( fd, NTSYNC_IOC_CREATE_EVENT, &event )) >= 0)
+    if (disable && atoi( disable ))
     {
-        wait.objs = (uintptr_t)&probe;
-        do ret = ioctl( fd, NTSYNC_IOC_WAIT_ANY, &wait );
-        while (ret < 0 && errno == EINTR);
-        close( probe );
-        if (!ret)
-        {
-            ntsync_device = fd;
-            fprintf( stderr, "ntsync: up and running.\n" );
-            return;
-        }
+        fprintf( stderr, "ntsync: disabled by PROTON_NO_NTSYNC.\n" );
+        return;
     }
-    close( fd );
+    if ((fd = open( "/dev/ntsync", O_RDONLY | O_CLOEXEC )) < 0)
+    {
+        int error = errno;
+        fprintf( stderr, "ntsync: cannot open /dev/ntsync: %s (errno %d), falling back.\n", strerror( error ), error );
+        return;
+    }
+    if (!probe_ntsync( fd ))
+    {
+        close( fd );
+        return;
+    }
+    ntsync_device = fd;
+    fprintf( stderr, "ntsync: up and running.\n" );
 #endif
 }
 

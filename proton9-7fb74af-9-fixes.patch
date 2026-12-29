@@ -1,0 +1,476 @@
+Base: 7fb74af0a6cd03c14c84765ce2805ca9ae50c2f4
+fd731163f5568424d39dc52483d27f920c45160e ntdll: Release the ARM64EC emulator stack at its allocation base.
+bf8ad60516144ccbb36dc714c319578ced84f042 winex11: Pass HWND and PID as native long elements to XChangeProperty.
+82d7078e2658db981949a5189c38edf8bbf9cd3b ntdll: Use unwind_context values only if the caller is not EC in capture_context.
+494623414b0385ae8df7dbbfd2978b0b8a845b8f ntdll: Synthesize caller context in ARM64EC RtlRaiseException.
+c6eb899b4e77ce983660382cc1589c3484aaf8f2 wow64: Notify the CPU backend after a successful execute flags change.
+a49e9189b8533c9ae0548db354421738e65a0dbc dnsapi: Resolve the Android DNS entry points once and handle unavailable APIs.
+992db2e5ea4bef739d53c917410625adcf3785c7 winex11: Validate keysym indices and retain the keyboard layout on refresh failure.
+acf65620f7edf4f1a3b69d38aaaf5c6a50763673 server: Probe kernel ntsync operations on private objects before startup.
+4af016012bde51a24b8fc477a50de18c3339705c server: Report kernel ntsync probe failures and explicit opt-out at startup.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4321,8 +4321,13 @@
+ #ifdef __aarch64__
+     if (teb->ChpeV2CpuAreaInfo)
+     {
+-        size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
++        /* Match the offset used in init_thread_stack(). MEM_RELEASE needs the allocation base. */
++        void *base = (char *)teb->ChpeV2CpuAreaInfo - page_size;
++        size = 0;
++        if (!NtFreeVirtualMemory( GetCurrentProcess(), &base, &size, MEM_RELEASE ))
++            teb->ChpeV2CpuAreaInfo = NULL;
++        else
++            WARN( "Failed to release ARM64EC emulator stack at %p.\n", base );
+     }
+ #endif
+     if (thread_data->kernel_stack)
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1046,6 +1046,8 @@
+  */
+ static void set_initial_wm_hints( Display *display, Window window, HWND hwnd )
+ {
++    unsigned long hwnd_data[2] = { (ULONG_PTR)hwnd & 0xffffffff, (ULONG64)(ULONG_PTR)hwnd >> 32 };
++    unsigned long pid_data;
+     long i;
+     DWORD pid = 0;
+     Atom protocols[3];
+@@ -1073,9 +1075,9 @@
+     XSetWMProperties(display, window, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+ 
+     NtUserGetWindowThread( hwnd, &pid );
+-    
+-    XChangeProperty(display, window, x11drv_atom(_NET_WM_PID),
+-                    XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid, 1);
++    pid_data = pid;
++    XChangeProperty( display, window, x11drv_atom(_NET_WM_PID),
++                     XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&pid_data, 1 );
+ 
+     XChangeProperty( display, window, x11drv_atom(XdndAware),
+                      XA_ATOM, 32, PropModeReplace, (unsigned char*)&dndVersion, 1 );
+@@ -1086,7 +1088,7 @@
+                          XA_WINDOW, 32, PropModeReplace, (unsigned char *)&user_time_window, 1 );
+ 
+     XChangeProperty( display, window, x11drv_atom(_NET_WM_HWND),
+-                      XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&hwnd, 2 );
++                     XA_CARDINAL, 32, PropModeReplace, (unsigned char *)hwnd_data, 2 );
+ }
+ 
+ 
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1300,7 +1300,8 @@
+     /* unwind one level to get register values from caller function */
+     unwind_context = *context;
+     unwind_one_frame( &unwind_context );
+-    memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
++    if (!RtlIsEcCode( unwind_context.Rip ))
++        memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
+ }
+ 
+ /***********************************************************************
+@@ -1951,8 +1952,12 @@
+          "add x0, sp, #0x20\n\t"
+          "bl \"#RtlCaptureContext\"\n\t"
+          "add x1, sp, #0x20\n\t"       /* context pointer */
+-         "ldr x0, [sp, #0x10]\n\t"     /* rec */
+-         "ldr x2, [x1, #0xf8]\n\t"     /* context->Rip */
++         "add x0, x1, #0x4d0\n\t"      /* orig stack pointer */
++         "str x0, [x1, #0x98]\n\t"     /* context->Rsp */
++         "ldr x0, [sp, #0x10]\n\t"     /* rec */
++         "str x0, [x1, #0x80]\n\t"     /* context->Rcx */
++         "ldr x2, [sp, #0x08]\n\t"     /* return address */
++         "str x2, [x1, #0xf8]\n\t"     /* context->Rip */
+          "str x2, [x0, #0x10]\n\t"     /* rec->ExceptionAddress */
+          "ldr w2, [x1, #0x30]\n\t"     /* context->ContextFlags */
+          "orr w2, w2, #0x20000000\n\t" /* CONTEXT_UNWOUND_TO_CALL */
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -829,12 +829,17 @@
+     {
+     case ProcessDefaultHardErrorMode:   /* ULONG */
+     case ProcessPriorityClass:   /* PROCESS_PRIORITY_CLASS */
+-    case ProcessExecuteFlags:   /* ULONG */
+     case ProcessPagePriority:   /* MEMORY_PRIORITY_INFORMATION */
+     case ProcessPowerThrottlingState:   /* PROCESS_POWER_THROTTLING_STATE */
+     case ProcessLeapSecondInformation:   /* PROCESS_LEAP_SECOND_INFO */
+         return NtSetInformationProcess( handle, class, ptr, len );
+ 
++    case ProcessExecuteFlags:   /* ULONG */
++        status = NtSetInformationProcess( handle, class, ptr, len );
++        if (!status && pBTCpuNotifyProcessExecuteFlagsChange)
++            pBTCpuNotifyProcessExecuteFlagsChange( *(ULONG *)ptr );
++        return status;
++
+     case ProcessAffinityMask:   /* ULONG_PTR */
+         if (len == sizeof(ULONG))
+         {
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -112,6 +112,7 @@
+ void     (WINAPI *pBTCpuNotifyMemoryDirty)( void *, SIZE_T ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryFree)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyMemoryProtect)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
++void     (WINAPI *pBTCpuNotifyProcessExecuteFlagsChange)(ULONG) = NULL;
+ void     (WINAPI *pBTCpuNotifyReadFile)( HANDLE, void *, SIZE_T, BOOL, NTSTATUS ) = NULL;
+ void     (WINAPI *pBTCpuNotifyUnmapViewOfSection)( void *, BOOL, NTSTATUS ) = NULL;
+ NTSTATUS (WINAPI *pBTCpuResetToConsistentState)( EXCEPTION_POINTERS * ) = NULL;
+@@ -857,6 +858,7 @@
+     GET_PTR( BTCpuNotifyMemoryDirty );
+     GET_PTR( BTCpuNotifyMemoryFree );
+     GET_PTR( BTCpuNotifyMemoryProtect );
++    GET_PTR( BTCpuNotifyProcessExecuteFlagsChange );
+     GET_PTR( BTCpuNotifyReadFile );
+     GET_PTR( BTCpuNotifyUnmapViewOfSection );
+     GET_PTR( BTCpuUpdateProcessorInformation );
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -46,6 +46,7 @@
+ extern void     (WINAPI *pBTCpuNotifyMemoryDirty)( void *, SIZE_T );
+ extern void     (WINAPI *pBTCpuNotifyMemoryFree)( void *, SIZE_T, ULONG, BOOL, NTSTATUS );
+ extern void     (WINAPI *pBTCpuNotifyMemoryProtect)( void *, SIZE_T, ULONG, BOOL, NTSTATUS );
++extern void     (WINAPI *pBTCpuNotifyProcessExecuteFlagsChange)(ULONG);
+ extern void     (WINAPI *pBTCpuNotifyReadFile)( HANDLE, void *, SIZE_T, BOOL, NTSTATUS );
+ extern void     (WINAPI *pBTCpuNotifyUnmapViewOfSection)( void *, BOOL, NTSTATUS );
+ extern void     (WINAPI *pBTCpuUpdateProcessorInformation)( SYSTEM_CPU_INFORMATION * );
+diff --git a/dlls/dnsapi/libresolv.c b/dlls/dnsapi/libresolv.c
+--- a/dlls/dnsapi/libresolv.c
++++ b/dlls/dnsapi/libresolv.c
+@@ -65,6 +65,7 @@
+ #define LIBANDROID_NAME "libandroid.so"
+ 
+ #include <dlfcn.h>
++#include <pthread.h>
+ enum ResNsendFlags : uint32_t {
+ 	ANDROID_RESOLV_NO_RETRY = 1 << 0,
+     ANDROID_RESOLV_NO_CACHE_STORE = 1 << 1,
+@@ -75,17 +76,28 @@
+  
+ #define NETWORK_UNSPECIFIED ((net_handle_t)0)
+ 
+-static void *libandroid_handle;
++static pthread_once_t resolver_once = PTHREAD_ONCE_INIT;
+ static int (*p_android_res_nquery)(net_handle_t network, const char *dname, int ns_class, int ns_type, uint32_t flags);
+ static int (*p_android_res_nresult)(int fd, int *rcode, uint8_t *answer, size_t anslen);
+ 
+-static void init_resolver( void ) {
+-	if (!libandroid_handle)
+-		libandroid_handle = dlopen(LIBANDROID_NAME, RTLD_GLOBAL | RTLD_NOW);
+-    if (!p_android_res_nquery)
+-    	p_android_res_nquery = dlsym(libandroid_handle, "android_res_nquery");
+-    if (!p_android_res_nresult)
+-    	p_android_res_nresult = dlsym(libandroid_handle, "android_res_nresult");
++static void init_resolver( void )
++{
++    void *handle = dlopen( LIBANDROID_NAME, RTLD_LOCAL | RTLD_NOW );
++
++    if (!handle)
++    {
++        WARN( "Failed to load %s: %s\n", LIBANDROID_NAME, dlerror() );
++        return;
++    }
++    p_android_res_nquery = dlsym( handle, "android_res_nquery" );
++    p_android_res_nresult = dlsym( handle, "android_res_nresult" );
++    if (!p_android_res_nquery || !p_android_res_nresult)
++    {
++        WARN( "Android DNS resolver functions unavailable\n" );
++        p_android_res_nquery = NULL;
++        p_android_res_nresult = NULL;
++        dlclose( handle );
++    }
+ }
+ 
+ static DNS_STATUS map_h_errno( int error )
+@@ -441,30 +453,31 @@
+     const struct query_params *params = args;
+     DNS_STATUS ret = ERROR_SUCCESS;
+     int len;
+-#ifdef __ANDROID__    
+-    uint32_t flags = 0;
+-	int fd = 0;
+-	int rcode = 0;
+-#endif
+-    init_resolver();
+-#ifndef __ANDROID__
+-    _res.options |= map_options( params->options );
+-    if ((len = res_query( params->name, ns_c_in, params->type, params->buf, *params->len )) < 0)
+-    	ret = map_h_errno( h_errno );
++#ifdef __ANDROID__
++    uint32_t flags = 0;
++    int fd, rcode = 0;
++
++    pthread_once( &resolver_once, init_resolver );
++    if (!p_android_res_nquery || !p_android_res_nresult) return DNS_ERROR_RCODE_NOT_IMPLEMENTED;
++
++    if (params->options & DNS_QUERY_BYPASS_CACHE)
++        flags = ANDROID_RESOLV_NO_CACHE_STORE | ANDROID_RESOLV_NO_CACHE_LOOKUP;
++
++    if ((fd = p_android_res_nquery( NETWORK_UNSPECIFIED, params->name, ns_c_in, params->type, flags )) < 0)
++        return DNS_ERROR_RCODE_REFUSED;
++
++    if ((len = p_android_res_nresult( fd, &rcode, params->buf, *params->len )) < 0)
++        ret = map_h_errno( rcode );
+     else
+         *params->len = len;
+ #else
+-	if (params->options & DNS_QUERY_BYPASS_CACHE)
+-		flags = ANDROID_RESOLV_NO_CACHE_STORE | ANDROID_RESOLV_NO_CACHE_LOOKUP;
+-
+- 	if ((fd = p_android_res_nquery( NETWORK_UNSPECIFIED, params->name, ns_c_in, params->type, flags)) < 0) 
+-    	return DNS_ERROR_RCODE_REFUSED;
+-   
+-    if ((len = p_android_res_nresult(fd, &rcode, params->buf, *params->len)) < 0) 
+-    	ret = map_h_errno( rcode );
+-	else
+-	    *params->len = len;
+-#endif	    
++    init_resolver();
++    _res.options |= map_options( params->options );
++    if ((len = res_query( params->name, ns_c_in, params->type, params->buf, *params->len )) < 0)
++        ret = map_h_errno( h_errno );
++    else
++        *params->len = len;
++#endif
+     return ret;
+ }
+  
+diff --git a/dlls/winex11.drv/keyboard.c b/dlls/winex11.drv/keyboard.c
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -1087,6 +1087,9 @@
+ 
+ static inline KeySym keycode_to_keysym( Display *display, KeyCode keycode, int index )
+ {
++    if (!key_mapping || keycode < min_keycode || keycode > max_keycode ||
++        index < 0 || index >= keysyms_per_keycode) return NoSymbol;
++
+     return key_mapping[(keycode - min_keycode) * keysyms_per_keycode + index];
+ }
+ 
+@@ -1564,6 +1567,31 @@
+ }
+ 
+ 
++/* Keep the previous layout if either request fails during MappingNotify. */
++static XModifierKeymap *update_keyboard_mapping( Display *display )
++{
++    int first, last, width;
++    XModifierKeymap *modifiers;
++    KeySym *mapping;
++
++    XDisplayKeycodes( display, &first, &last );
++    if (first < 0 || last < first || last >= ARRAY_SIZE(keyc2vkey)) return NULL;
++    if (!(mapping = XGetKeyboardMapping( display, first, last - first + 1, &width ))) return NULL;
++    if (width <= 0 || !(modifiers = XGetModifierMapping( display )))
++    {
++        XFree( mapping );
++        return NULL;
++    }
++
++    if (key_mapping) XFree( key_mapping );
++    key_mapping = mapping;
++    keysyms_per_keycode = width;
++    min_keycode = first;
++    max_keycode = last;
++    return modifiers;
++}
++
++
+ /**********************************************************************
+  *		X11DRV_InitKeyboard
+  */
+@@ -1599,11 +1627,14 @@
+     int vkey_range;
+ 
+     pthread_mutex_lock( &kbd_mutex );
+-    XDisplayKeycodes(display, &min_keycode, &max_keycode);
+-    if (key_mapping) XFree( key_mapping );
+-    key_mapping = XGetKeyboardMapping( display, min_keycode, max_keycode + 1 - min_keycode, &keysyms_per_keycode );
+-
+-    mmp = XGetModifierMapping(display);
++    if (!(mmp = update_keyboard_mapping( display )))
++    {
++        pthread_mutex_unlock( &kbd_mutex );
++        WARN( "Failed to refresh X11 keyboard mapping\n" );
++        return;
++    }
++
++    NumLockMask = ScrollLockMask = 0;
+     kcp = mmp->modifiermap;
+     for (i = 0; i < 8; i += 1) /* There are 8 modifier keys */
+     {
+@@ -1643,6 +1674,7 @@
+     e2.type = KeyPress;
+ 
+     memset(keyc2vkey, 0, sizeof(keyc2vkey));
++    memset(keyc2scan, 0, sizeof(keyc2scan));
+     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+     {
+         char buf[30];
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -24,6 +24,7 @@
+ #include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <unistd.h>
+ 
+ #include "ntstatus.h"
+@@ -41,32 +42,101 @@
+ 
+ int ntsync_device = -1;
+ 
++#ifdef __linux__
++static int do_probe_ioctl( int fd, unsigned long request, void *arg, const char *name )
++{
++    int ret;
++
++    do ret = ioctl( fd, request, arg );
++    while (ret < 0 && errno == EINTR);
++    if (ret < 0)
++    {
++        int error = errno;
++        fprintf( stderr, "ntsync: %s failed: %s (errno %d), falling back.\n", name, strerror( error ), error );
++    }
++    return ret;
++}
++#define probe_ioctl(fd,request,arg) do_probe_ioctl( fd, request, arg, #request )
++
++/* Probe only private objects, before publishing the device to any client.
++ * Both waits use an expired absolute deadline and must succeed immediately. */
++static int probe_ntsync( int fd )
++{
++    struct ntsync_event_args event = { .manual = 1 };
++    struct ntsync_mutex_args mutex = { .owner = 1, .count = 1 };
++    struct ntsync_sem_args sem = { .max = 1 };
++    int objs[3] = { -1, -1, -1 };
++    struct ntsync_wait_args wait = { .objs = (uintptr_t)objs, .count = 1, .owner = 1, .index = ~0u };
++    unsigned int prev, release = 1, owner = 1;
++    int success = 0;
++    unsigned int i;
++
++    if ((objs[0] = probe_ioctl( fd, NTSYNC_IOC_CREATE_EVENT, &event )) < 0) goto done;
++    if ((objs[1] = probe_ioctl( fd, NTSYNC_IOC_CREATE_MUTEX, &mutex )) < 0) goto done;
++    if ((objs[2] = probe_ioctl( fd, NTSYNC_IOC_CREATE_SEM, &sem )) < 0) goto done;
++
++    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_SET, &prev ) < 0) goto done;
++    if (probe_ioctl( fd, NTSYNC_IOC_WAIT_ANY, &wait ) < 0) goto done;
++    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_READ, &event ) < 0) goto done;
++    if (wait.index || !event.manual || !event.signaled)
++    {
++        fprintf( stderr, "ntsync: invalid WAIT_ANY result (index %u, manual %u, signaled %u), falling back.\n",
++                 wait.index, event.manual, event.signaled );
++        goto done;
++    }
++
++    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_UNLOCK, &mutex ) < 0) goto done;
++    if (probe_ioctl( objs[2], NTSYNC_IOC_SEM_RELEASE, &release ) < 0) goto done;
++    mutex.owner = mutex.count = 0;
++    sem.count = 1;
++    wait.count = ARRAY_SIZE(objs);
++    if (probe_ioctl( fd, NTSYNC_IOC_WAIT_ALL, &wait ) < 0) goto done;
++    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_READ, &mutex ) < 0) goto done;
++    if (probe_ioctl( objs[2], NTSYNC_IOC_SEM_READ, &sem ) < 0) goto done;
++    if (mutex.owner != owner || mutex.count != 1 || sem.count || sem.max != 1)
++    {
++        fprintf( stderr, "ntsync: invalid WAIT_ALL result (owner %u, count %u, semaphore %u/%u), falling back.\n",
++                 mutex.owner, mutex.count, sem.count, sem.max );
++        goto done;
++    }
++
++    if (probe_ioctl( objs[1], NTSYNC_IOC_MUTEX_KILL, &owner ) < 0) goto done;
++    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_RESET, &prev ) < 0) goto done;
++    if (probe_ioctl( objs[0], NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) goto done;
++    success = 1;
++
++done:
++    for (i = 0; i < ARRAY_SIZE(objs); ++i)
++        if (objs[i] >= 0) close( objs[i] );
++    return success;
++}
++#undef probe_ioctl
++#endif
++
+ void ntsync_init(void)
+ {
+ #ifdef __linux__
+     const char *disable = getenv( "PROTON_NO_NTSYNC" );
+-    struct ntsync_event_args event = { .manual = 1, .signaled = 1 };
+-    struct ntsync_wait_args wait = { .count = 1, .owner = 1 };
+-    int fd, probe, ret;
+-
+-    if (disable && atoi( disable )) return;
+-    if ((fd = open( "/dev/ntsync", O_RDONLY | O_CLOEXEC )) < 0) return;
+-
+-    /* Some Android kernels expose a partial ABI or restrict ioctls. */
+-    if ((probe = ioctl( fd, NTSYNC_IOC_CREATE_EVENT, &event )) >= 0)
+-    {
+-        wait.objs = (uintptr_t)&probe;
+-        do ret = ioctl( fd, NTSYNC_IOC_WAIT_ANY, &wait );
+-        while (ret < 0 && errno == EINTR);
+-        close( probe );
+-        if (!ret)
+-        {
+-            ntsync_device = fd;
+-            fprintf( stderr, "ntsync: up and running.\n" );
+-            return;
+-        }
+-    }
+-    close( fd );
++    int fd;
++
++    if (disable && atoi( disable ))
++    {
++        fprintf( stderr, "ntsync: disabled by PROTON_NO_NTSYNC.\n" );
++        return;
++    }
++    if ((fd = open( "/dev/ntsync", O_RDONLY | O_CLOEXEC )) < 0)
++    {
++        int error = errno;
++        fprintf( stderr, "ntsync: cannot open /dev/ntsync: %s (errno %d), falling back.\n", strerror( error ), error );
++        return;
++    }
++    if (!probe_ntsync( fd ))
++    {
++        close( fd );
++        return;
++    }
++    ntsync_device = fd;
++    fprintf( stderr, "ntsync: up and running.\n" );
+ #endif
+ }
+ 
+diff --git a/README.ntsync b/README.ntsync
+--- a/README.ntsync
++++ b/README.ntsync
+@@ -1,8 +1,16 @@
+ Kernel NTSync on Linux and Android
+ 
+-At startup wineserver opens /dev/ntsync and tests event creation and a
+-zero-timeout wait. On success it prints "ntsync: up and running." and
+-passes the same device to every client. No extra library is required.
++At startup wineserver opens /dev/ntsync and checks the event, mutex and
++semaphore operations used by Wine on temporary objects. WAIT_ANY and
++WAIT_ALL must succeed immediately and produce the expected object states.
++On success it prints "ntsync: up and running." and passes the same device
++to every client. No extra library is required.
++
++If opening the device or a probe ioctl fails, stderr identifies the failed
++operation, the system error and its number. Unexpected wait results are
++reported separately. All temporary descriptors are closed before startup
++continues. On Android set WINEESYNC=1 to request esync as a fallback if
++available. Otherwise wineserver uses server-side synchronization.
+ 
+ Set PROTON_NO_NTSYNC=1 before starting wineserver to skip the probe.
+ If the probe fails or is disabled the original fsync, esync and server

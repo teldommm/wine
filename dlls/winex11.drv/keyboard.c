@@ -1087,6 +1087,9 @@ static const WORD xfree86_vendor_key_vkey[256] =
 
 static inline KeySym keycode_to_keysym( Display *display, KeyCode keycode, int index )
 {
+    if (!key_mapping || keycode < min_keycode || keycode > max_keycode ||
+        index < 0 || index >= keysyms_per_keycode) return NoSymbol;
+
     return key_mapping[(keycode - min_keycode) * keysyms_per_keycode + index];
 }
 
@@ -1564,6 +1567,31 @@ X11DRV_KEYBOARD_DetectLayout( Display *display )
 }
 
 
+/* Keep the previous layout if either request fails during MappingNotify. */
+static XModifierKeymap *update_keyboard_mapping( Display *display )
+{
+    int first, last, width;
+    XModifierKeymap *modifiers;
+    KeySym *mapping;
+
+    XDisplayKeycodes( display, &first, &last );
+    if (first < 0 || last < first || last >= ARRAY_SIZE(keyc2vkey)) return NULL;
+    if (!(mapping = XGetKeyboardMapping( display, first, last - first + 1, &width ))) return NULL;
+    if (width <= 0 || !(modifiers = XGetModifierMapping( display )))
+    {
+        XFree( mapping );
+        return NULL;
+    }
+
+    if (key_mapping) XFree( key_mapping );
+    key_mapping = mapping;
+    keysyms_per_keycode = width;
+    min_keycode = first;
+    max_keycode = last;
+    return modifiers;
+}
+
+
 /**********************************************************************
  *		X11DRV_InitKeyboard
  */
@@ -1599,11 +1627,14 @@ void X11DRV_InitKeyboard( Display *display )
     int vkey_range;
 
     pthread_mutex_lock( &kbd_mutex );
-    XDisplayKeycodes(display, &min_keycode, &max_keycode);
-    if (key_mapping) XFree( key_mapping );
-    key_mapping = XGetKeyboardMapping( display, min_keycode, max_keycode + 1 - min_keycode, &keysyms_per_keycode );
+    if (!(mmp = update_keyboard_mapping( display )))
+    {
+        pthread_mutex_unlock( &kbd_mutex );
+        WARN( "Failed to refresh X11 keyboard mapping\n" );
+        return;
+    }
 
-    mmp = XGetModifierMapping(display);
+    NumLockMask = ScrollLockMask = 0;
     kcp = mmp->modifiermap;
     for (i = 0; i < 8; i += 1) /* There are 8 modifier keys */
     {
@@ -1643,6 +1674,7 @@ void X11DRV_InitKeyboard( Display *display )
     e2.type = KeyPress;
 
     memset(keyc2vkey, 0, sizeof(keyc2vkey));
+    memset(keyc2scan, 0, sizeof(keyc2scan));
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
         char buf[30];

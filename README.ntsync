@@ -1,8 +1,16 @@
 Kernel NTSync on Linux and Android
 
-At startup wineserver opens /dev/ntsync and tests event creation and a
-zero-timeout wait. On success it prints "ntsync: up and running." and
-passes the same device to every client. No extra library is required.
+At startup wineserver opens /dev/ntsync and checks the event, mutex and
+semaphore operations used by Wine on temporary objects. WAIT_ANY and
+WAIT_ALL must succeed immediately and produce the expected object states.
+On success it prints "ntsync: up and running." and passes the same device
+to every client. No extra library is required.
+
+If opening the device or a probe ioctl fails, stderr identifies the failed
+operation, the system error and its number. Unexpected wait results are
+reported separately. All temporary descriptors are closed before startup
+continues. On Android set WINEESYNC=1 to request esync as a fallback if
+available. Otherwise wineserver uses server-side synchronization.
 
 Set PROTON_NO_NTSYNC=1 before starting wineserver to skip the probe.
 If the probe fails or is disabled the original fsync, esync and server
