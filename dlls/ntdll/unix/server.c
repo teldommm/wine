@@ -831,6 +831,24 @@ NTSTATUS WINAPI NtTestAlert(void)
 }
 
 
+/* These requests close a private wait handle on the server, bypassing NtClose.
+ * Keep the cache locked until the server has consumed the handle, but never
+ * while waiting for the APC or thread context itself. */
+unsigned int server_call_with_wait_handle( void *req, HANDLE handle )
+{
+    sigset_t sigset;
+    unsigned int ret;
+
+    if (!do_ntsync()) return wine_server_call( req );
+
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    close_inproc_sync( handle );
+    ret = server_call_unlocked( req );
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    return ret;
+}
+
+
 /***********************************************************************
  *           server_queue_process_apc
  */
@@ -866,7 +884,7 @@ unsigned int server_queue_process_apc( HANDLE process, const apc_call_t *call, a
             SERVER_START_REQ( get_apc_result )
             {
                 req->handle = wine_server_obj_handle( handle );
-                if (!(ret = wine_server_call( req ))) *result = reply->result;
+                if (!(ret = server_call_with_wait_handle( req, handle ))) *result = reply->result;
             }
             SERVER_END_REQ;
 

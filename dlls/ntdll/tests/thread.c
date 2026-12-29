@@ -186,6 +186,73 @@ static void test_unique_teb(void)
     ok( args1.teb != args2.teb, "Multiple threads have TEB %p.\n", args1.teb );
 }
 
+static DWORD WINAPI suspend_wait_proc( void *param )
+{
+    const HANDLE *events = param;
+    HANDLE ready = events[0], done = events[1];
+
+    SetEvent( ready );
+    return WaitForSingleObject( done, 10000 );
+}
+
+static void test_suspend_handle_reuse(void)
+{
+    static HANDLE events[2];
+    HANDLE thread, event;
+    NTSTATUS status;
+    DWORD ret;
+    ULONG count;
+    unsigned int i;
+
+    events[0] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    events[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    ok( events[0] && events[1], "Failed to create events.\n" );
+    if (!events[0] || !events[1]) goto done;
+
+    thread = CreateThread( NULL, 0, suspend_wait_proc, events, 0, NULL );
+    ok( !!thread, "Failed to create thread.\n" );
+    if (!thread) goto done;
+    ret = WaitForSingleObject( events[0], 5000 );
+    ok( ret == WAIT_OBJECT_0, "Thread did not start, got %#lx.\n", ret );
+
+    for (i = 0; i < 16 && ret == WAIT_OBJECT_0; i++)
+    {
+        count = ~0u;
+        status = NtSuspendThread( thread, &count );
+        ok( !status, "Suspend %u returned %#lx.\n", i, status );
+        if (!status) ok( !count, "Unexpected previous suspend count %lu.\n", count );
+        if (status && status != STATUS_PENDING) break;
+
+        /* A premature STATUS_PENDING can leave the suspend count incremented. */
+        status = NtResumeThread( thread, &count );
+        ok( !status && count == 1, "Resume %u returned %#lx, count %lu.\n", i, status, count );
+        if (status) break;
+
+        /* Alternate between a second suspend and an event reusing the handle. */
+        if (!(i % 2)) continue;
+
+        /* A new event may reuse the private context handle closed by the server. */
+        event = CreateEventW( NULL, TRUE, FALSE, NULL );
+        ok( !!event, "Failed to create event.\n" );
+        if (!event) break;
+        ret = WaitForSingleObject( event, 0 );
+        ok( ret == WAIT_TIMEOUT, "New event %p already signaled, got %#lx.\n", event, ret );
+        status = NtSetEvent( event, NULL );
+        ok( !status, "NtSetEvent returned %#lx.\n", status );
+        ret = WaitForSingleObject( event, 0 );
+        ok( ret == WAIT_OBJECT_0, "Event was not signaled, got %#lx.\n", ret );
+        CloseHandle( event );
+    }
+
+    SetEvent( events[1] );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( ret == WAIT_OBJECT_0, "Thread did not exit, got %#lx.\n", ret );
+    CloseHandle( thread );
+done:
+    if (events[0]) CloseHandle( events[0] );
+    if (events[1]) CloseHandle( events[1] );
+}
+
 static void test_errno(void)
 {
     int val;
@@ -210,5 +277,6 @@ START_TEST(thread)
 
     test_dbg_hidden_thread_creation();
     test_unique_teb();
+    test_suspend_handle_reuse();
     test_errno();
 }

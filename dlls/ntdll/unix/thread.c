@@ -1677,7 +1677,7 @@ NTSTATUS WINAPI NtSuspendThread( HANDLE handle, ULONG *ret_count )
         {
             req->handle = wine_server_obj_handle( handle );
             req->waited_handle = wine_server_obj_handle( wait_handle );
-            ret = wine_server_call( req );
+            ret = server_call_with_wait_handle( req, wait_handle );
         }
         SERVER_END_REQ;
     }
@@ -1844,7 +1844,7 @@ NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, USHORT ma
             req->machine = machine;
             req->native_flags = flags & get_native_context_flags( native_machine, machine );
             wine_server_set_reply( req, server_contexts, sizeof(server_contexts) );
-            ret = wine_server_call( req );
+            ret = server_call_with_wait_handle( req, context_handle );
             count = wine_server_reply_size( reply ) / sizeof(server_contexts[0]);
         }
         SERVER_END_REQ;

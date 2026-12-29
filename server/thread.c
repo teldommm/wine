@@ -341,7 +341,8 @@ static struct context *create_thread_context( struct thread *thread )
     struct context *context;
     if (!(context = alloc_object( &context_ops ))) return NULL;
     context->status = STATUS_PENDING;
-    init_inproc_event( &context->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+    /* suspend_thread and get_thread_context close the wait handle without NtClose. Do not cache it. */
+    init_inproc_event( &context->obj.inproc_sync, INPROC_SYNC_DELEGATED, 1, 0 );
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
     return context;
@@ -674,7 +675,8 @@ static struct thread_apc *create_apc( struct object *owner, const apc_call_t *ca
         apc->caller      = NULL;
         apc->owner       = owner;
         apc->executed    = 0;
-        init_inproc_event( &apc->obj.inproc_sync, INPROC_SYNC_INTERNAL, 1, 0 );
+        /* get_apc_result closes the wait handle without NtClose. Do not cache it. */
+        init_inproc_event( &apc->obj.inproc_sync, INPROC_SYNC_DELEGATED, 1, 0 );
         apc->result.type = APC_NONE;
         if (owner) grab_object( owner );
     }

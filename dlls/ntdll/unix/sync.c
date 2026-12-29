@@ -1710,7 +1710,11 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     /* if alertable, we need to query the server */
     if (alertable)
     {
-        if (do_ntsync()) return inproc_wait( 0, NULL, WaitAny, TRUE, timeout );
+        if (do_ntsync())
+        {
+            NTSTATUS ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, timeout );
+            return ret == STATUS_TIMEOUT ? STATUS_SUCCESS : ret;
+        }
 
         if (do_fsync())
         {

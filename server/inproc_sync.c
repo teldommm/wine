@@ -33,6 +33,7 @@
 
 #include "file.h"
 #include "handle.h"
+#include "process.h"
 #include "request.h"
 #include "thread.h"
 #ifdef __linux__
@@ -136,7 +137,7 @@ void ntsync_init(void)
         return;
     }
     ntsync_device = fd;
-    fprintf( stderr, "ntsync: up and running.\n" );
+    fprintf( stderr, "ntsync: up and running. Temporary handle cache fix active.\n" );
 #endif
 }
 
@@ -221,6 +222,38 @@ int get_inproc_sync_fd( struct inproc_sync *sync )
     return sync->fd;
 }
 
+/* Diagnostic only. Remember a bounded sample of uncached, temporary handles.
+ * A later event, mutex or semaphore at that number must be a different object. */
+static void trace_temporary_handle( struct object *obj, obj_handle_t handle, unsigned int type )
+{
+    static struct { process_id_t pid; obj_handle_t handle; } recent[64];
+    static unsigned int seen, reused;
+    process_id_t pid = get_process_id( current->process );
+    unsigned int slot = ((handle >> 2) ^ (pid >> 2)) % ARRAY_SIZE(recent);
+
+    if (reused >= 16) return;
+    if (obj->inproc_sync.type == INPROC_SYNC_DELEGATED)
+    {
+        recent[slot].pid = pid;
+        recent[slot].handle = handle;
+        if (seen < 8)
+        {
+            ++seen;
+            fprintf( stderr, "ntsync: temporary wait pid=%04x tid=%04x handle=%04x (uncached)\n",
+                     pid, current->id, handle );
+        }
+    }
+    else if (recent[slot].pid == pid && recent[slot].handle == handle)
+    {
+        recent[slot].handle = 0;
+        if (type != INPROC_SYNC_EVENT && type != INPROC_SYNC_MUTEX && type != INPROC_SYNC_SEMAPHORE) return;
+        ++reused;
+        fprintf( stderr, "ntsync: temporary handle reused pid=%04x tid=%04x handle=%04x as %s\n",
+                 pid, current->id, handle, type == INPROC_SYNC_EVENT ? "event" :
+                 type == INPROC_SYNC_MUTEX ? "mutex" : "semaphore" );
+    }
+}
+
 DECL_HANDLER(get_inproc_sync_fd)
 {
     struct object *obj;
@@ -246,7 +279,11 @@ DECL_HANDLER(get_inproc_sync_fd)
     else if (!obj->ops->signaled) set_error( STATUS_OBJECT_TYPE_MISMATCH );
     else set_error( STATUS_NOT_IMPLEMENTED );
 
-    if (fd >= 0) send_client_fd( current->process, fd, req->handle );
+    if (fd >= 0)
+    {
+        if (!send_client_fd( current->process, fd, req->handle ))
+            trace_temporary_handle( obj, req->handle, reply->type );
+    }
     else if (!get_error()) set_error( STATUS_INVALID_HANDLE );
     release_object( obj );
 }
