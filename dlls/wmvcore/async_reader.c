@@ -635,6 +635,7 @@ static DWORD WINAPI async_reader_callback_thread(void *arg)
 
     struct async_reader *reader = arg;
     struct list *entry;
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hr = S_OK;
 
     IWMReaderCallback_OnStatus(reader->callback, WMT_OPENED, S_OK,
@@ -719,6 +720,7 @@ static DWORD WINAPI async_reader_callback_thread(void *arg)
 
     LeaveCriticalSection(&reader->callback_cs);
 
+    if (SUCCEEDED(com_hr)) CoUninitialize();
     TRACE("Reader is stopping; exiting.\n");
     return 0;
 }

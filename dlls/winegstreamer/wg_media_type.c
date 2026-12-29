@@ -304,18 +304,24 @@ static void init_caps_from_video_cinepak(GstCaps *caps, const MFVIDEOFORMAT *for
 
 static void init_caps_from_video_h264(GstCaps *caps, const MFVIDEOFORMAT *format, UINT format_size)
 {
+    UINT extra_size = format_size > sizeof(*format) ? format_size - sizeof(*format) : 0;
+
     gst_structure_remove_field(gst_caps_get_structure(caps, 0), "format");
     gst_structure_set_name(gst_caps_get_structure(caps, 0), "video/x-h264");
-    if (format_size - sizeof(*format) >= sizeof(UINT32) && *(UINT32 *)(format + 1) == 0x01000000)
+    gst_caps_set_simple(caps, "alignment", G_TYPE_STRING, "au", NULL);
+
+    if (extra_size >= 4 && !memcmp(format + 1, "\x00\x00\x00\x01", 4))
     {
-        init_caps_codec_data_name(caps, format + 1, format_size - sizeof(*format), "streamheader");
+        init_caps_codec_data_name(caps, format + 1, extra_size, "streamheader");
         gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, "byte-stream", NULL);
     }
-    else
+    else if (extra_size)
     {
-        init_caps_codec_data_name(caps, format + 1, format_size - sizeof(*format), "codec_data");
-        gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, format_size - sizeof(*format) ? "avc" : "byte-stream", NULL);
+        init_caps_codec_data_name(caps, format + 1, extra_size, "codec_data");
+        gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, "avc", NULL);
     }
+    else
+        gst_caps_set_simple(caps, "stream-format", G_TYPE_STRING, "byte-stream", NULL);
 }
 
 static void init_caps_from_video_wmv(GstCaps *caps, const MFVIDEOFORMAT *format, UINT format_size,
