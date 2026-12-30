@@ -3715,7 +3715,10 @@ NTSTATUS send_hardware_message( HWND hwnd, const INPUT *input, const RAWINPUT *r
             req->input.mouse.flags = input->mi.dwFlags;
             req->input.mouse.time  = input->mi.time;
             req->input.mouse.info  = input->mi.dwExtraInfo;
-            req->flags |= SEND_HWMSG_RAWINPUT;
+            if (!(flags & SEND_HWMSG_INJECTED) && (input->mi.dwFlags & WINE_MOUSEEVENTF_NO_RAWINPUT))
+                req->input.mouse.flags &= ~WINE_MOUSEEVENTF_NO_RAWINPUT;
+            else
+                req->flags |= SEND_HWMSG_RAWINPUT;
             break;
         case INPUT_KEYBOARD:
             req->input.kbd.vkey  = input->ki.wVk;

@@ -1,9 +1,7 @@
 #!/bin/bash
 # wine-proton-9.0-arm64ec for Android (arm64ec + aarch64 + i386).
 #
-# Toolchain/termuxfs setup follows the existing proton CI scripts. Configure flags are the ones
-# from this tree's build.sh (built --without-xinput --without-xinput2: raw mouse input / WM_INPUT
-# is derived from core pointer events in win32u, not from XI2 raw events).
+# XI2 supplies raw mouse deltas independently of the desktop cursor position.
 
 export ARCH="aarch64"
 export WIN_ARCH="arm64ec,aarch64,i386"
@@ -123,8 +121,8 @@ do
       --without-xcomposite \
       --with-xcursor \
       --without-xinerama \
-      --without-xinput \
-      --without-xinput2 \
+      --with-xinput \
+      --with-xinput2 \
       --without-xrandr \
       --without-xrender \
       --without-xshape \
@@ -186,6 +184,11 @@ do
       driver=lib/wine/aarch64-unix/winex11.so
       if ! grep -aFq 'XcursorImagesLoadCursor' "$driver"; then
         echo "Missing Xcursor support in $driver. Check libXcursor headers and reconfigure." >&2
+        exit 1
+      fi
+
+      if ! grep -aFq 'XISelectEvents' "$driver"; then
+        echo "Missing XInput2 support in $driver. Check libXi headers and reconfigure." >&2
         exit 1
       fi
 

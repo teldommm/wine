@@ -342,7 +342,7 @@ void x11drv_xinput2_init( struct x11drv_thread_data *data )
     XIEventMask mask;
     int count;
 
-    if (!xinput2_available || pXIQueryVersion( data->display, &major, &minor ))
+    if (!xinput2_available || !pXGetEventData || !pXFreeEventData || pXIQueryVersion( data->display, &major, &minor ))
     {
         WARN( "XInput 2.0 not available\n" );
         xinput2_available = FALSE;
@@ -363,7 +363,14 @@ void x11drv_xinput2_init( struct x11drv_thread_data *data )
     else
     {
         XIDeviceInfo *pointer_info = pXIQueryDevice( data->display, data->xinput2_pointer, &count );
+        if (!pointer_info || !count)
+        {
+            if (pointer_info) pXIFreeDeviceInfo( pointer_info );
+            data->xinput2_pointer = 0;
+            return;
+        }
         update_relative_valuators( pointer_info->classes, pointer_info->num_classes );
+        if (data->x_valuator.number < 0 || data->y_valuator.number < 0) data->xinput2_pointer = 0;
         pXIFreeDeviceInfo( pointer_info );
     }
 #endif
@@ -379,6 +386,12 @@ void X11DRV_XInput2_Enable( Display *display, Window window, long event_mask )
     unsigned char mask_bits[XIMaskLen(XI_LASTEVENT)];
     BOOL raw = (window == None);
     XIEventMask mask;
+
+    if (!xinput2_available || !data || !data->xinput2_pointer)
+    {
+        if (!raw) XSelectInput( display, window, event_mask );
+        return;
+    }
 
     mask.mask     = mask_bits;
     mask.mask_len = sizeof(mask_bits);
@@ -434,7 +447,11 @@ static BOOL grab_clipping_window( const RECT *clip )
         return FALSE;
     }
 
-    if (!xinput2_available) {
+    if (!xinput2_available
+#ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+        || !data->xinput2_pointer
+#endif
+       ) {
     	WARN( "XInput2 not supported, refusing to clip to %s\n", wine_dbgstr_rect(clip) );
     	NtUserClipCursor( NULL );
     	return TRUE;
@@ -620,6 +637,11 @@ static void send_mouse_input( HWND hwnd, Window window, unsigned int state, INPU
     struct x11drv_win_data *data;
 
     input->type = INPUT_MOUSE;
+#ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+    /* The desktop receives XI2 raw motion and buttons, including during grabs. */
+    if (xinput2_available && x11drv_thread_data()->xinput2_pointer)
+        input->mi.dwFlags |= WINE_MOUSEEVENTF_NO_RAWINPUT;
+#endif
 
     if (!hwnd)
     {
@@ -1481,7 +1503,7 @@ BOOL X11DRV_SetCursorPos( INT x, INT y )
     //pXFixesHideCursor( data->display, root_window );
     XWarpPointer( data->display, root_window, root_window, 0, 0, 0, 0, pos.x, pos.y );
     data->warp_serial = NextRequest( data->display );
-    //pXFixesShowCursor( data->display, root_window );
+    XNoOp( data->display ); /* advance past the warp serial even when XFixes is disabled */
     XFlush( data->display ); /* avoids bad mouse lag in games that do their own mouse warping */
     TRACE( "warped to (fake) %d,%d serial %lu\n", x, y, data->warp_serial );
     return TRUE;
@@ -1829,7 +1851,11 @@ static BOOL X11DRV_RawMotion( XGenericEventCookie *xev )
     if (!map_raw_event_coords( event, &input, &rawinput )) return FALSE;
 
     if (!thread_data->xi2_rawinput_only)
+    {
+        /* Clipped motion updates the legacy cursor only. */
+        input.mi.dwFlags |= WINE_MOUSEEVENTF_NO_RAWINPUT;
         __wine_send_input( 0, &input, NULL );
+    }
     else
     {
         rawinput.header.dwType = RIM_TYPEMOUSE;

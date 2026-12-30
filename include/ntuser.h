@@ -1425,6 +1425,8 @@ static inline BOOL NtUserEnumChildWindows( HWND hwnd, WNDENUMPROC proc, LPARAM l
 }
 
 /* Wine extensions */
+/* Internal INPUT_MOUSE flag for drivers delivering WM_INPUT separately. */
+#define WINE_MOUSEEVENTF_NO_RAWINPUT 0x10000
 W32KAPI BOOL WINAPI __wine_send_input( HWND hwnd, const INPUT *input, const RAWINPUT *rawinput );
 
 /* HACK: We use some WM specific hacks in user32 and we need the user
