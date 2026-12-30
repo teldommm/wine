@@ -2323,6 +2323,7 @@ HKLM,%CurrentVersion%\Telephony\Country List\998,"SameAreaRule",,"G"
 11,,winetest.exe,-
 ; themes
 10,resources\themes\light,light.msstyles
+10,resources\themes\win10,win10.msstyles
 ; skip .NET fake dlls in Wine Mono package
 11,,aspnet_regiis.exe,-
 11,,ngen.exe,-

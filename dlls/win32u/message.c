@@ -3810,6 +3810,9 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
                 toggle_caret( msg->hwnd );
                 return 0;
 
+            case SYSTEM_TIMER_CAPTION_HOT:
+                check_caption_hot( msg->hwnd );
+                return 0;
             case SYSTEM_TIMER_TRACK_MOUSE:
                 update_mouse_tracking_info( msg->hwnd );
                 return 0;

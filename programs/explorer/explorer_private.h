@@ -22,10 +22,21 @@
 #define __WINE_EXPLORER_PRIVATE_H
 
 extern void manage_desktop( WCHAR *arg );
-extern void initialize_systray( BOOL using_root, BOOL enable_shell );
+extern void initialize_systray( BOOL using_root, BOOL enable_shell, BOOL show_systray, BOOL no_tray_items );
 extern void initialize_appbar(void);
 extern void handle_parent_notify( HWND hwnd, WPARAM wp );
 extern void do_startmenu( HWND owner );
+extern void do_win10_startmenu( HWND tray );
+extern void do_run_dialog(void);
+extern BOOL shell_dark(void);
+extern const WCHAR *shell_font_face(void);
+extern BOOL is_win10_style(void);
+extern COLORREF get_accent_color(void);
+extern void show_theme_settings(void);
+extern void show_desktop_menu( HWND hwnd, LPARAM lparam );
+extern HICON get_shortcut_icon( const WCHAR *path );
+extern BOOL paint_shell_wallpaper( HWND hwnd, HDC hdc );
+extern void reset_shell_wallpaper(void);
 extern LRESULT menu_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
 #endif  /* __WINE_EXPLORER_PRIVATE_H */
