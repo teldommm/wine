@@ -121,7 +121,7 @@ do
       --without-usb \
       --without-xfixes \
       --without-xcomposite \
-      --without-xcursor \
+      --with-xcursor \
       --without-xinerama \
       --without-xinput \
       --without-xinput2 \
@@ -181,6 +181,13 @@ do
       for entry in bin/wine bin/wineserver lib/wine share/wine; do
         [[ -e "$entry" ]] || { echo "Missing $OUTPUT_DIR/$entry" >&2; exit 1; }
       done
+
+      # Wine resolves this symbol with dlsym, so it survives stripping.
+      driver=lib/wine/aarch64-unix/winex11.so
+      if ! grep -aFq 'XcursorImagesLoadCursor' "$driver"; then
+        echo "Missing Xcursor support in $driver. Check libXcursor headers and reconfigure." >&2
+        exit 1
+      fi
 
       archive="$HOME/$PACKAGE_NAME.tar.zst"
       partial=$(mktemp "$archive.XXXXXX")
